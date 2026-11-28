@@ -27,7 +27,7 @@ func TestSensitivePathReturnsNotFound(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/secret.pem", nil)
 	ctx := RequestContext{
 		Req:       req,
-		Dir:       dir,
+		Tree:      testTree(t, dir),
 		Sensitive: sensitive,
 	}
 
@@ -50,8 +50,8 @@ func TestTLSFilesAllowedWhenNotSensitive(t *testing.T) {
 	dir := t.TempDir()
 	req := httptest.NewRequest(http.MethodGet, "/server.key", nil)
 	ctx := RequestContext{
-		Req: req,
-		Dir: dir,
+		Req:  req,
+		Tree: testTree(t, dir),
 	}
 
 	result := runDefaultChecks(t, &ctx)
@@ -68,8 +68,8 @@ func TestHtaccessErrorsReturnNotFound(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodGet, "/file.txt", nil)
 	ctx := RequestContext{
-		Req: req,
-		Dir: dir,
+		Req:  req,
+		Tree: testTree(t, dir),
 	}
 
 	result := runDefaultChecks(t, &ctx)
@@ -98,7 +98,7 @@ func TestHtaccessOverridesCredentialsBeforeAuth(t *testing.T) {
 	req.SetBasicAuth("ht", "pass")
 	ctx := RequestContext{
 		Req:      req,
-		Dir:      dir,
+		Tree:     testTree(t, dir),
 		Username: "cliuser",
 		Password: "clipass",
 	}
@@ -110,8 +110,8 @@ func TestHtaccessOverridesCredentialsBeforeAuth(t *testing.T) {
 	if !ctx.Authed {
 		t.Fatalf("expected request to be authenticated")
 	}
-	if ctx.Username != "ht" || ctx.Password != "pass" {
-		t.Fatalf("expected htaccess credentials to override defaults")
+	if ctx.Username != "cliuser" || ctx.Password != "clipass" {
+		t.Fatal("path override mutated server defaults")
 	}
 }
 
@@ -119,8 +119,8 @@ func TestHtaccessPathReturnsNotFound(t *testing.T) {
 	dir := t.TempDir()
 	req := httptest.NewRequest(http.MethodGet, "/.htaccess", nil)
 	ctx := RequestContext{
-		Req: req,
-		Dir: dir,
+		Req:  req,
+		Tree: testTree(t, dir),
 	}
 
 	result := runDefaultChecks(t, &ctx)
@@ -142,7 +142,7 @@ func TestAllowedIPsPrecedeAuth(t *testing.T) {
 	req.SetBasicAuth("user", "pass")
 	ctx := RequestContext{
 		Req:        req,
-		Dir:        t.TempDir(),
+		Tree:       testTree(t, t.TempDir()),
 		AllowedIPs: checker,
 		Username:   "user",
 		Password:   "pass",
@@ -165,7 +165,7 @@ func TestCleanPathPrecedesAuth(t *testing.T) {
 	req.SetBasicAuth("bad", "creds")
 	ctx := RequestContext{
 		Req:      req,
-		Dir:      t.TempDir(),
+		Tree:     testTree(t, t.TempDir()),
 		Username: "user",
 		Password: "pass",
 	}
@@ -197,7 +197,7 @@ func TestAuthPrecedesRequestAuthorization(t *testing.T) {
 	req.SetBasicAuth("bad", "creds")
 	ctx := RequestContext{
 		Req:      req,
-		Dir:      dir,
+		Tree:     testTree(t, dir),
 		Username: "user",
 		Password: "pass",
 	}

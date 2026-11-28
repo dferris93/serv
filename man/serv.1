@@ -1,4 +1,4 @@
-.TH SERV 1 "February 2026" "serv" "User Commands"
+.TH SERV 1 "November 28, 2026" "serv" "User Commands"
 .SH NAME
 serv \- lightweight HTTP/HTTPS file server with access controls
 .SH SYNOPSIS
@@ -6,27 +6,41 @@ serv \- lightweight HTTP/HTTPS file server with access controls
 .RI [ options ]
 .SH DESCRIPTION
 serv is a lightweight Go HTTP/HTTPS file server for sharing a directory.
-It provides TLS (including optional mTLS), basic auth with optional per-directory
+It provides TLS (including optional mTLS), basic auth with per-directory
 \&.htaccess overrides, IP allowlists, custom response headers, redirects, and a
 custom directory listing.
 .PP
-serv is secure by default. It blocks path traversal, symlink and hardlink escapes,
-serving dotfiles, and never serves .htaccess. Configured TLS cert/key/CA files
+By default, serv blocks path traversal, symlink and hardlink escapes and
+dotfiles. It always protects .htaccess. Configured TLS cert/key/CA files
 are never listed or downloadable, even if they live in the served tree or are
 symlinked into it.
+.PP
+GET and HEAD supply a strong SHA-256 ETag for files up to 1 MiB. A matching
+ETag in If-Range permits resuming. Dates, stale tags and conditional ranges
+on larger files yield a full response. Larger files stream with metadata
+checks. Publish them by renaming a completed file into place.
+Public reads default to Cache-Control: no-cache. Access-controlled responses,
+one-time transfers and errors use no-store.
 .SH OPTIONS
 .TP
 .BR \-port " " \fIN\fR
 Port to listen on. Default is 8889.
 .TP
 .BR \-ip " " \fIADDR\fR
-IP address to listen on. Default is 127.0.0.1.
+IP address to listen on. Default is 127.0.0.1. An explicitly empty address
+is an error.
 .TP
 .BR \-log " " \fIPATH\fR
 Log file path. Empty writes to stdout.
+Use a dedicated file. A regular log destination must have a single link and
+must be distinct from TLS files and credential files.
+Diagnostics directed into a protected input are suppressed.
 .TP
 .BR \-dir " " \fIPATH\fR
-Directory to serve. Default is the current working directory.
+Directory to serve. Default is the current working directory. An explicitly
+empty path is an error.
+If the directory is renamed or replaced, serv continues to use the directory
+it opened at startup. Restart serv to use the replacement.
 .TP
 .BR \-cacert " " \fIPATH\fR
 Path to CA certificate file for TLS (optional). When
@@ -40,7 +54,7 @@ Path to host certificate file for TLS (optional).
 Path to private key file for TLS (optional).
 .TP
 .BR \-mtls
-Require client certificate for TLS (optional).
+Require client certificate for TLS. Requires \-cert, \-key, and \-cacert.
 .TP
 .BR \-username " " \fIUSER\fR
 Username for basic auth (optional). Supports
@@ -59,13 +73,17 @@ If either \-username or \-password is set, both must resolve to non-empty
 values or startup fails.
 .TP
 .BR \-insecure
-Allow insecure symlinks and files. Disables symlink and hardlink checks.
+Allow symlink targets outside the served directory. A multiply-linked file
+is eligible only if all links can be verified in the same directory of at
+most 4096 entries and each name passes the access checks. One-time transfers
+require a single link.
 .TP
 .BR \-allowdotfiles
 Allow files starting with a dot (except .htaccess).
 .TP
 .BR \-allowedips " " \fILIST\fR
-Comma-separated list of allowed IPs or CIDR blocks.
+Comma-separated list of allowed IPs or CIDR blocks. An explicitly empty
+allowlist is an error.
 .TP
 .BR \-header " " \fIKEY:VALUE\fR
 HTTP headers to include in the response. Can specify multiple.
@@ -75,17 +93,47 @@ Redirects to add. Can specify multiple.
 .TP
 .BR \-filter " " \fIGLOB\fR
 Glob patterns to hide from directory listings and block direct access.
-Can specify multiple.
+Invalid patterns stop startup.
+Patterns match literal spaces and Go glob escapes. A second match also
+checks the previous behavior of trimming whitespace and treating backslashes
+as directory separators.
+Filtering a directory also blocks its descendants. Can specify multiple.
+Existing components of a filtered route must use their stored spelling,
+including on filesystems that accept alternate case or Unicode forms.
 .TP
 .BR \-upload
 Enable browser uploads (optional).
+Browser POSTs identified as cross-origin return HTTP 403.
+Same-origin uploads and command-line uploads are supported.
+The browser uploader stops on redirects. Unsupported HTTP content encodings
+or MIME transfer encodings return HTTP 415 before publication. Multipart
+file parts also accept quoted-printable. Ambiguous content types or malformed
+multipart field headers return HTTP 400 before publication.
+Ordinary filename POSTs support If-None-Match: * for create-only uploads.
+With overwriting enabled, If-Match with an ETag from GET or HEAD requires
+matching file contents. If-Unmodified-Since has one-second precision. An
+unsatisfied precondition returns HTTP 412. Directory and one-time uploads
+reject write preconditions. Content-Range on a request or multipart part
+returns HTTP 400 before any files are published.
 .TP
 .BR \-uploadmaxmb " " \fIN\fR
 Maximum upload request size in MB (optional). Default is 100.
-Set to 0 for unlimited request size.
+Set to 0 for unlimited request size. For overwrites, the total size of the
+existing files verified in a request is limited to this many MiB, or
+100 MiB when set to 0. Exceeding the verification limit returns HTTP 413.
 .TP
 .BR \-uploadoverwrite
-Allow uploaded files to overwrite existing files.
+Allow replacement of regular files. Preserve ownership, ordinary permissions,
+and Linux POSIX access ACLs. Successful uploads sync the file and directory.
+Replacing an existing file requires a Linux read lease on that file.
+The existing file is hashed when its name is received and verified again
+before publication.
+An active writer or unavailable lease prevents replacement.
+Repeated destination names in an ordinary multipart upload reject the
+entire batch.
+With this option the browser submits ordinary multi-file selections as a single
+request, so the request size limit applies to the whole selection.
+A URL ending in / or /. requires an existing directory.
 .TP
 .BR \-trustproxyheaders
 Trust X-Forwarded-For and X-Real-IP headers in request logs.
@@ -94,7 +142,24 @@ Use only behind a trusted proxy that strips client-supplied proxy headers.
 .BR \-otd " " \fIPATH\fR
 Directory whose files are deleted after one successful full GET.
 Can specify multiple. Relative paths are resolved under the served directory.
-HEAD, conditional 304, and range 206 responses do not delete the file.
+Publish closed files by renaming them into this directory. Removal follows
+a successful response flush and verification of the delivered file version.
+An error or cancellation at flush retains the file. After a successful
+flush on an active request, local verification continues if the client
+closes its connection.
+Before removing the file, serv checks that its parent directory is still
+in place and rereads its contents under a Linux read lease to verify the
+SHA-256 digest of the bytes written to the response.
+HEAD, conditional 304, and range 206 responses leave the file available.
+Use one Range header with at most 200 byte ranges. A range probe that
+would be ignored returns HTTP 416 and retains the file. A stale If-Range
+validator requests a full response.
+Recognized browser prefetches are refused. One-time responses use
+Cache-Control: no-store. A change to the source during a full response can
+abort that response after headers have been sent.
+One-time consumption requires Linux read leases on these files. An unavailable
+lease returns HTTP 503 before delivery. Interrupted cleanup can leave the file
+under its original basename in an adjacent .serv-upload-hold-* directory.
 .TP
 .BR \-otu " " \fIPATH\fR
 Directory that accepts one-time uploads and blocks downloads.
@@ -102,9 +167,23 @@ Can specify multiple. Relative paths are resolved under the served directory.
 These directories show upload controls, hide all entries,
 store uploads as name_sha256.ext, reject duplicate SHA-256 content,
 and return 404 for direct file downloads.
+Duplicate checks compare bytes of eligible, same-size files. They skip
+protected files and subtrees the submitting user cannot access.
+Full comparisons have a budget of 4 MiB or the largest submitted file,
+whichever is greater. Each candidate with a previously observed differing
+byte can require one additional byte read. If the check needs more work or
+another check is active, retry after the delay in the Retry-After header.
+A single-file upload returns HTTP 503 in this case. For a partially successful
+batch (HTTP 207), retry only the files marked for retry.
 .SH HTACCESS
 If a .htaccess file exists in a directory (or any parent up to the served root),
 its username/password override the CLI \-username/\-password for that subtree.
+Requests through symlinks must satisfy the credentials for each alias and the
+final target. Each uses the CLI credentials when its subtree has no override.
+With \-insecure, external targets inherit their nearest .htaccess file
+along the target's filesystem path.
+An invalid .htaccess entry blocks the subtree. A symlink used to share
+credentials must point to a file also named .htaccess.
 The format supports username/password entries with ':' or '=' delimiters
 (e.g. "username: admin"). .htaccess is never served to clients.
 .SH SECURITY
@@ -112,7 +191,8 @@ By default, serv rejects path traversal, symlink escapes, and hardlinks.
 It hides dotfiles and sensitive TLS files from listings and direct access.
 Use \-insecure or \-allowdotfiles only if you understand the risks.
 If TLS cert/key/CA files are configured, serv never lists or serves those
-specific files, even if they live in the served tree or are symlinked or
+specific files. Configured access logs and JSON credential files receive the
+same protection, even if they live in the served tree or are symlinked or
 hardlinked into it.
 .SH LOGGING
 Access logs use the socket remote address by default.

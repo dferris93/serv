@@ -1,21 +1,30 @@
 package handler
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"serv/internal/logging"
+	"serv/internal/security"
 )
 
-func ResolveOneTimeDownloadDirs(root string, dirs []string) ([]string, error) {
-	return resolveConfiguredDirs(root, dirs, "one-time download")
+func ResolveOneTimeDownloadDirs(tree security.Tree, dirs []string) ([]string, error) {
+	return resolveConfiguredDirs(tree, dirs, "one-time download")
 }
 
-func ResolveOneTimeUploadDirs(root string, dirs []string) ([]string, error) {
-	return resolveConfiguredDirs(root, dirs, "one-time upload")
+func ResolveOneTimeUploadDirs(tree security.Tree, dirs []string) ([]string, error) {
+	return resolveConfiguredDirs(tree, dirs, "one-time upload")
 }
 
 func ValidateOneTimeDirSeparation(downloadDirs []string, uploadDirs []string) error {
@@ -35,61 +44,39 @@ func pathsOverlap(left string, right string) bool {
 	return pathWithinDir(left, right, true) || pathWithinDir(right, left, true)
 }
 
-func resolveConfiguredDirs(root string, dirs []string, label string) ([]string, error) {
+func resolveConfiguredDirs(tree security.Tree, dirs []string, label string) ([]string, error) {
 	if len(dirs) == 0 {
 		return nil, nil
 	}
 
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
-		return nil, err
-	}
-	rootAbs = filepath.Clean(rootAbs)
-	rootResolved, err := filepath.EvalSymlinks(rootAbs)
-	if err != nil {
-		return nil, err
-	}
-	rootResolved = filepath.Clean(rootResolved)
-
+	// Policy directories must be in the serving tree even in insecure mode.
+	tree.AllowInsecure = false
 	seen := make(map[string]struct{})
 	out := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
-		dir = strings.TrimSpace(dir)
-		if dir == "" {
-			continue
+		if strings.TrimSpace(dir) == "" {
+			return nil, fmt.Errorf("%s directory is empty", label)
 		}
 
-		fullPath := dir
-		if !filepath.IsAbs(fullPath) {
-			fullPath = filepath.Join(rootAbs, fullPath)
+		rel := dir
+		if filepath.IsAbs(dir) {
+			var err error
+			rel, err = tree.RootRelative(dir)
+			if err != nil {
+				return nil, fmt.Errorf("%s directory %q: %w", label, dir, err)
+			}
 		}
-		fullPath, err = filepath.Abs(fullPath)
-		if err != nil {
-			return nil, err
-		}
-		fullPath = filepath.Clean(fullPath)
-
-		if !pathWithinDir(rootAbs, fullPath, true) {
-			return nil, fmt.Errorf("%s directory %q is outside served directory %q", label, dir, root)
-		}
-
-		info, err := os.Stat(fullPath)
+		fullPath, resolved, err := tree.Resolve(rel)
 		if err != nil {
 			return nil, fmt.Errorf("%s directory %q: %w", label, dir, err)
+		}
+		info, err := tree.Root.Stat(resolved)
+		if err != nil {
+			return nil, err
 		}
 		if !info.IsDir() {
 			return nil, fmt.Errorf("%s path %q is not a directory", label, dir)
 		}
-
-		resolvedPath, err := filepath.EvalSymlinks(fullPath)
-		if err != nil {
-			return nil, fmt.Errorf("%s directory %q: %w", label, dir, err)
-		}
-		resolvedPath = filepath.Clean(resolvedPath)
-		if !pathWithinDir(rootResolved, resolvedPath, true) {
-			return nil, fmt.Errorf("%s directory %q resolves outside served directory %q", label, dir, root)
-		}
-		fullPath = resolvedPath
 
 		if _, ok := seen[fullPath]; ok {
 			continue
@@ -119,10 +106,6 @@ func (h *Handler) pathInDirs(fullPath string, dirs []string, allowSame bool) boo
 		return false
 	}
 	fullAbs = filepath.Clean(fullAbs)
-	if resolved, err := filepath.EvalSymlinks(fullAbs); err == nil {
-		fullAbs = filepath.Clean(resolved)
-	}
-
 	for _, dir := range dirs {
 		dirAbs, err := filepath.Abs(dir)
 		if err != nil {
@@ -137,24 +120,6 @@ func (h *Handler) pathInDirs(fullPath string, dirs []string, allowSame bool) boo
 	return false
 }
 
-func (h *Handler) oneTimeDownloadKey(fullPath string, info os.FileInfo) (string, bool) {
-	if len(h.OneTimeDownloadDirs) == 0 || info == nil || info.IsDir() || !info.Mode().IsRegular() {
-		return "", false
-	}
-
-	fullAbs, err := filepath.Abs(fullPath)
-	if err != nil {
-		return "", false
-	}
-	fullAbs = filepath.Clean(fullAbs)
-
-	if h.pathInDirs(fullAbs, h.OneTimeDownloadDirs, false) {
-		return fullAbs, true
-	}
-
-	return "", false
-}
-
 func pathWithinDir(dir string, path string, allowSame bool) bool {
 	rel, err := filepath.Rel(dir, path)
 	if err != nil {
@@ -166,55 +131,256 @@ func pathWithinDir(dir string, path string, allowSame bool) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (h *Handler) claimOneTimeDownload(key string) bool {
-	h.oneTimeMu.Lock()
-	defer h.oneTimeMu.Unlock()
-
-	if h.oneTimeActive == nil {
-		h.oneTimeActive = make(map[string]struct{})
-	}
-	if _, ok := h.oneTimeActive[key]; ok {
-		return false
-	}
-	h.oneTimeActive[key] = struct{}{}
-	return true
-}
-
-func (h *Handler) releaseOneTimeDownload(key string) {
-	h.oneTimeMu.Lock()
-	defer h.oneTimeMu.Unlock()
-	delete(h.oneTimeActive, key)
-}
-
-func (h *Handler) serveOneTimeDownload(rw *logging.ResponseWriter, r *http.Request, fullPath string, file *os.File, info os.FileInfo, key string, authed bool) {
-	if !h.claimOneTimeDownload(key) {
-		_ = file.Close()
+func (h *Handler) serveOneTimeDownload(rw *logging.ResponseWriter, r *http.Request, opened *openedPath, authed bool) {
+	key := opened.fullPath
+	if !h.claimTransfer(key) {
 		h.logAndReturnError(rw, r, authed, "404 not found", http.StatusNotFound)
 		return
 	}
-	defer h.releaseOneTimeDownload(key)
-	defer file.Close()
-
-	http.ServeContent(rw, r, info.Name(), info.ModTime(), file)
-	h.logRequest(r, rw)
-
-	if rw.StatusCode != http.StatusOK || rw.WriteErr != nil {
-		return
-	}
-	pathInfo, err := os.Stat(fullPath)
+	defer h.releaseTransfer(key)
+	// A concurrent request may have opened this inode before another request
+	// consumed it. Validate it after acquiring the claim, before sending bytes.
+	rel := filepath.FromSlash(opened.resolvedRel)
+	dir, err := h.Root.OpenRoot(filepath.Dir(rel))
 	if err != nil {
-		if h.Logger != nil {
-			h.Logger.Printf("Error checking one-time download %q before removal: %v", fullPath, err)
-		}
+		h.logAndReturnError(rw, r, authed, "404 not found", http.StatusNotFound)
 		return
 	}
-	if !os.SameFile(info, pathInfo) {
-		if h.Logger != nil {
-			h.Logger.Printf("Skipped removing one-time download %q because the path changed during serving", fullPath)
-		}
+	defer dir.Close()
+	name := filepath.Base(rel)
+	pathInfo, err := dir.Lstat(name)
+	if err != nil || !os.SameFile(opened.info, pathInfo) {
+		h.logAndReturnError(rw, r, authed, "404 not found", http.StatusNotFound)
 		return
 	}
-	if err := os.Remove(fullPath); err != nil && h.Logger != nil {
-		h.Logger.Printf("Error removing one-time download %q: %v", fullPath, err)
+
+	delivery := &oneTimeResponse{ResponseWriter: rw, file: opened.file, expected: opened.info, dir: dir, name: name}
+	serveFileContent(delivery, r, opened)
+	if delivery.err != nil {
+		h.Logger.Printf("One-time download %q unavailable: %v", key, delivery.err)
 	}
+	h.logRequest(r, rw)
+	if delivery.transferring && (delivery.err != nil || rw.WriteErr != nil || rw.Size != delivery.length) {
+		// The headers are committed. Closing the stream tells the client that
+		// it received an incomplete file, including with chunked responses.
+		panic(http.ErrAbortHandler)
+	}
+
+	if delivery.acceptedHash == nil || rw.StatusCode != http.StatusOK || rw.WriteErr != nil || rw.Size != opened.info.Size() {
+		return
+	}
+	if err := http.NewResponseController(rw.ResponseWriter).Flush(); err != nil {
+		h.Logger.Printf("Retaining one-time download %q after flush error: %v", key, err)
+		return
+	}
+	requestCtx := r.Context()
+	if requestCtx.Err() != nil {
+		return
+	}
+	// A client may close the connection as soon as it receives the final
+	// byte. After confirming the flush, finish the local handoff inside this
+	// handler even if the connection closes. Honor any caller-set deadline.
+	commitCtx := context.WithoutCancel(requestCtx)
+	if deadline, ok := requestCtx.Deadline(); ok {
+		var cancel context.CancelFunc
+		commitCtx, cancel = context.WithDeadline(commitCtx, deadline)
+		defer cancel()
+	}
+	if err := h.consumeDownload(commitCtx, dir, name, opened, delivery.acceptedHash.Sum(nil)); err != nil {
+		h.Logger.Printf("One-time download %q: %v", key, err)
+	}
+}
+
+// ServeContent decides whether a conditional or range request needs a full
+// response. Probe lease support only for responses eligible for deletion.
+type oneTimeResponse struct {
+	*logging.ResponseWriter
+	file           *os.File
+	expected       os.FileInfo
+	dir            *os.Root
+	name           string
+	transferring   bool
+	rangeRequested bool
+	length         int64
+	acceptedHash   hash.Hash
+	err            error
+}
+
+func (w *oneTimeResponse) WriteHeader(status int) {
+	if status == http.StatusOK && w.rangeRequested {
+		// ServeContent can ignore a range, for example on an empty file or
+		// when overlapping ranges add up to more than the file size. The
+		// request did not authorize consuming the entire one-time file.
+		w.err = fmt.Errorf("requested byte range was not served")
+		w.Header().Del("Content-Type")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", w.expected.Size()))
+		http.Error(w.ResponseWriter, w.err.Error(), http.StatusRequestedRangeNotSatisfiable)
+		return
+	}
+	if status == http.StatusOK {
+		// Other handlers and processes can open the same inode under different
+		// names. Hold this nonblocking claim until the open file is closed.
+		if w.err = claimFile(w.file); w.err == nil {
+			info, err := w.dir.Lstat(w.name)
+			if err != nil || !os.SameFile(info, w.expected) {
+				w.err = os.ErrNotExist
+			}
+		}
+		if w.err != nil {
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Last-Modified")
+			if errors.Is(w.err, syscall.EWOULDBLOCK) || errors.Is(w.err, os.ErrNotExist) {
+				http.Error(w.ResponseWriter, "404 not found", http.StatusNotFound)
+			} else {
+				http.Error(w.ResponseWriter, "one-time file is unavailable", http.StatusServiceUnavailable)
+			}
+			return
+		}
+		var release func()
+		release, w.err = guardRemoval(w.file)
+		if w.err == nil {
+			w.err = w.checkVersion()
+			release()
+		}
+		if w.err != nil {
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Last-Modified")
+			http.Error(w.ResponseWriter, "one-time file is busy or cannot be safely removed", http.StatusServiceUnavailable)
+			return
+		}
+		w.transferring = true
+		w.length = w.expected.Size()
+		w.acceptedHash = sha256.New()
+	} else if status == http.StatusPartialContent {
+		// ServeContent supplies a length for both single and multipart ranges.
+		w.length, w.err = strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
+		if w.err == nil {
+			w.err = w.checkVersion()
+		}
+		if w.err != nil {
+			w.Header().Del("Content-Range")
+			w.Header().Del("Content-Encoding")
+			w.Header().Del("Last-Modified")
+			http.Error(w.ResponseWriter, "one-time file changed during download", http.StatusServiceUnavailable)
+			return
+		}
+		w.transferring = true
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *oneTimeResponse) Write(p []byte) (int, error) {
+	// ServeContent has already read these bytes. Check their source before
+	// passing them to the transport, without holding a lease over network I/O.
+	if w.transferring && w.err == nil {
+		w.err = w.checkVersion()
+	}
+	if w.err != nil {
+		return 0, w.err
+	}
+	n, err := w.ResponseWriter.Write(p)
+	if w.acceptedHash != nil {
+		w.acceptedHash.Write(p[:n])
+	}
+	return n, err
+}
+
+func (w *oneTimeResponse) checkVersion() error {
+	info, err := w.file.Stat()
+	if err != nil {
+		return err
+	}
+	if !sameVersion(w.expected, info) || !sameChangeTime(w.expected, info) {
+		return fmt.Errorf("file changed during one-time download")
+	}
+	return nil
+}
+
+// A download can outlive the name of its parent directory. Pinning the handle
+// prevents redirection, but consuming a file moved into an ordinary directory
+// would still remove the publisher's data.
+func (h *Handler) downloadParentMatches(dir *os.Root, opened *openedPath) bool {
+	full, rel, _, err := h.resolveTransferPath(filepath.Dir(opened.resolvedRel))
+	if err != nil || full != filepath.Dir(opened.fullPath) {
+		return false
+	}
+	expected, err := dir.Stat(".")
+	if err != nil {
+		return false
+	}
+	current, err := h.LstatResolved(rel)
+	return err == nil && os.SameFile(expected, current)
+}
+
+func (h *Handler) consumeDownload(ctx context.Context, dir *os.Root, name string, opened *openedPath, deliveredDigest []byte) error {
+	if !h.downloadParentMatches(dir, opened) {
+		return fmt.Errorf("retained file because its parent directory moved")
+	}
+	release, err := guardRemoval(opened.file)
+	if err != nil {
+		return fmt.Errorf("retained file because exclusive access to its contents could not be verified: %w", err)
+	}
+	defer release()
+	info, err := dir.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !sameVersion(opened.info, info) || !sameChangeTime(opened.info, info) {
+		return fmt.Errorf("retained file changed during transfer")
+	}
+	// On filesystems with coarse timestamps a same-length rewrite can leave
+	// the observed version unchanged. Compare the actual delivered bytes
+	// while new writers are excluded, before moving the public entry.
+	actual, err := guardedDigest(ctx, opened.file, opened.info)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(actual, deliveredDigest) {
+		return fmt.Errorf("retained file with content changed during delivery")
+	}
+	if !h.downloadParentMatches(dir, opened) || ctx.Err() != nil || !removalGuardIntact(opened.file) {
+		return fmt.Errorf("retained file because removal conditions changed")
+	}
+	held, err := holdEntry(dir, filepath.Dir(opened.fullPath), name)
+	if err != nil {
+		return err
+	}
+	defer held.close()
+	info, err = held.Root.Lstat(name)
+	if err != nil || !sameVersion(opened.info, info) || !removalGuardIntact(opened.file) {
+		return restoreEntry(held, name)
+	}
+	if err := errors.Join(held.fd.Sync(), held.public.Sync()); err != nil {
+		return errors.Join(err, restoreEntry(held, name))
+	}
+	if !h.downloadParentMatches(dir, opened) || ctx.Err() != nil || !removalGuardIntact(opened.file) {
+		return restoreEntry(held, name)
+	}
+	return held.Root.Remove(name)
+}
+
+// The caller holds a read lease. Stop promptly when a writer requests it.
+func guardedDigest(ctx context.Context, file *os.File, info os.FileInfo) ([]byte, error) {
+	digest := sha256.New()
+	remaining := info.Size()
+	src := io.NewSectionReader(file, 0, remaining)
+	buf := make([]byte, min(remaining, 256<<10))
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !removalGuardIntact(file) {
+			return nil, errDestinationBusy
+		}
+		n, err := io.ReadFull(src, buf[:min(int64(len(buf)), remaining)])
+		if err != nil {
+			return nil, err
+		}
+		digest.Write(buf[:n])
+		remaining -= int64(n)
+	}
+	if !fileVersionMatches(file, info) || !removalGuardIntact(file) {
+		return nil, fmt.Errorf("file changed during content verification")
+	}
+	return digest.Sum(nil), ctx.Err()
 }

@@ -20,9 +20,23 @@ import (
 	"serv/internal/security"
 )
 
-func newTestHandler(dir string) *Handler {
+func testTree(t *testing.T, dir string) security.Tree {
+	t.Helper()
+	canonical, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return security.Tree{Root: root}
+}
+
+func newTestHandler(t *testing.T, dir string) *Handler {
 	return &Handler{
-		Dir:    dir,
+		Tree:   testTree(t, dir),
 		Logger: log.New(io.Discard, "", 0),
 	}
 }
@@ -80,7 +94,7 @@ func TestHandlerServesFile(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/hello.txt", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -109,7 +123,7 @@ func TestHandlerRejectsSymlinkSwapAfterRequestChecks(t *testing.T) {
 		t.Fatalf("write outside secret: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	swapped := false
 	h.RequestChecks = []security.RequestCheck{
 		func(ctx *security.RequestContext) *security.CheckResult {
@@ -149,7 +163,7 @@ func TestHandlerRejectsUnsupportedDirectoryMethod(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodPut, "/", strings.NewReader("body"))
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -171,7 +185,7 @@ func TestHandlerRejectsUnsupportedFileMethod(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodDelete, "/hello.txt", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -185,6 +199,7 @@ func TestHandlerRejectsUnsupportedFileMethod(t *testing.T) {
 }
 
 func TestHandlerDeletesOneTimeDownloadAfterSuccessfulGet(t *testing.T) {
+	requireReadLease(t)
 	dir := t.TempDir()
 	otdDir := filepath.Join(dir, "otd")
 	if err := os.Mkdir(otdDir, 0o700); err != nil {
@@ -194,12 +209,12 @@ func TestHandlerDeletesOneTimeDownloadAfterSuccessfulGet(t *testing.T) {
 	if err := os.WriteFile(path, []byte("once"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
-	otdDirs, err := ResolveOneTimeDownloadDirs(dir, []string{"otd"})
+	otdDirs, err := ResolveOneTimeDownloadDirs(testTree(t, dir), []string{"otd"})
 	if err != nil {
 		t.Fatalf("resolve one-time dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeDownloadDirs = otdDirs
 
 	req := httptest.NewRequest(http.MethodGet, "/otd/once.txt", nil)
@@ -224,6 +239,7 @@ func TestHandlerDeletesOneTimeDownloadAfterSuccessfulGet(t *testing.T) {
 }
 
 func TestHandlerOneTimeDownloadDoesNotRemoveChangedPath(t *testing.T) {
+	requireReadLease(t)
 	dir := t.TempDir()
 	otdDir := filepath.Join(dir, "otd")
 	if err := os.Mkdir(otdDir, 0o700); err != nil {
@@ -233,12 +249,12 @@ func TestHandlerOneTimeDownloadDoesNotRemoveChangedPath(t *testing.T) {
 	if err := os.WriteFile(path, []byte("once"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
-	otdDirs, err := ResolveOneTimeDownloadDirs(dir, []string{"otd"})
+	otdDirs, err := ResolveOneTimeDownloadDirs(testTree(t, dir), []string{"otd"})
 	if err != nil {
 		t.Fatalf("resolve one-time dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeDownloadDirs = otdDirs
 	h.Headers = map[string]string{"X-Swap-Path": "1"}
 
@@ -255,10 +271,11 @@ func TestHandlerOneTimeDownloadDoesNotRemoveChangedPath(t *testing.T) {
 			}
 		},
 	}
-	h.ServeHTTP(rw, req)
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d body=%q", rr.Code, rr.Body.String())
+	// A rename may change ctime even though the open file's bytes are intact.
+	// Both an aborted transfer and delivery of the original bytes are valid.
+	aborted := responseAborted(t, h, rw, req)
+	if rr.Code != http.StatusOK || (aborted && rr.Body.Len() != 0) || (!aborted && rr.Body.String() != "once") {
+		t.Fatalf("status %d aborted %t body %q", rr.Code, aborted, rr.Body.String())
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -302,12 +319,12 @@ func TestHandlerOneTimeDownloadIgnoresHeadAndRange(t *testing.T) {
 	if err := os.WriteFile(path, []byte("once"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
-	otdDirs, err := ResolveOneTimeDownloadDirs(dir, []string{"otd"})
+	otdDirs, err := ResolveOneTimeDownloadDirs(testTree(t, dir), []string{"otd"})
 	if err != nil {
 		t.Fatalf("resolve one-time dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeDownloadDirs = otdDirs
 
 	req := httptest.NewRequest(http.MethodHead, "/otd/once.txt", nil)
@@ -343,10 +360,10 @@ func TestResolveOneTimeDownloadDirsRejectsOutsideRoot(t *testing.T) {
 		t.Fatalf("mkdir outside: %v", err)
 	}
 
-	if _, err := ResolveOneTimeDownloadDirs(dir, []string{outside}); err == nil {
+	if _, err := ResolveOneTimeDownloadDirs(testTree(t, dir), []string{outside}); err == nil {
 		t.Fatalf("expected absolute outside directory to be rejected")
 	}
-	if _, err := ResolveOneTimeDownloadDirs(dir, []string{"../outside"}); err == nil {
+	if _, err := ResolveOneTimeDownloadDirs(testTree(t, dir), []string{"../outside"}); err == nil {
 		t.Fatalf("expected relative outside directory to be rejected")
 	}
 }
@@ -377,7 +394,7 @@ func TestHandlerRequiresAuth(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.Username = "user"
 	h.Password = "pass"
 
@@ -403,7 +420,7 @@ func TestHandlerHtaccessOverridesCredentials(t *testing.T) {
 		t.Fatalf("write htaccess: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.Username = "cli"
 	h.Password = "cli"
 
@@ -423,7 +440,7 @@ func TestHandlerDotfileAccess(t *testing.T) {
 		t.Fatalf("write dotfile: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/.hidden", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -449,7 +466,7 @@ func TestHandlerSensitivePathNotFound(t *testing.T) {
 		t.Fatalf("resolve sensitive files: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.Sensitive = sensitive
 	req := httptest.NewRequest(http.MethodGet, "/secret.pem", nil)
 	rr := httptest.NewRecorder()
@@ -465,7 +482,7 @@ func TestHandlerHtaccessNotFound(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, ".htaccess"), []byte("username: x\npassword: y\n"), 0o600); err != nil {
 		t.Fatalf("write htaccess: %v", err)
 	}
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/.htaccess", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -481,7 +498,7 @@ func TestHandlerAllowsTLSLikeFilesWhenNotSensitive(t *testing.T) {
 		t.Fatalf("write tls file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/server.key", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -500,7 +517,7 @@ func TestHandlerFilterGlobsBlockAccess(t *testing.T) {
 		t.Fatalf("write file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.FilterGlobs = []string{"*.log"}
 	req := httptest.NewRequest(http.MethodGet, "/app.log", nil)
 	rr := httptest.NewRecorder()
@@ -530,7 +547,7 @@ func TestHandlerListingFiltersEntries(t *testing.T) {
 		t.Fatalf("resolve sensitive files: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.Sensitive = sensitive
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.SetBasicAuth("x", "y")
@@ -557,7 +574,7 @@ func TestHandlerListingFiltersEntries(t *testing.T) {
 
 func TestHandlerUploadMultipleFiles(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 1024 * 1024
 
@@ -590,11 +607,10 @@ func TestHandlerUploadMultipleFiles(t *testing.T) {
 
 func TestHandlerUploadSerializesSameDestination(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadOverwrite = true
 
 	firstReader, firstWriter := io.Pipe()
-	firstStarted := make(chan struct{})
 	firstDone := make(chan uploadFileResult, 1)
 	var closeOnce sync.Once
 	closeFirst := func() {
@@ -605,15 +621,19 @@ func TestHandlerUploadSerializesSameDestination(t *testing.T) {
 	defer closeFirst()
 
 	go func() {
-		close(firstStarted)
-		firstDone <- h.storeUploadedContent(uploadTarget{
+		defer firstReader.Close()
+		firstDone <- h.storeUploadedContent(t.Context(), &uploadTarget{
 			TargetDir: dir,
 			FileName:  "same.txt",
 		}, "same.txt", firstReader)
 	}()
 
-	<-firstStarted
-	second := h.storeUploadedContent(uploadTarget{
+	// The pipe write returns only after the first upload holds the claim
+	// and starts copying. Keep the pipe open during the competing request.
+	if _, err := firstWriter.Write([]byte("first")); err != nil {
+		t.Fatalf("write first upload: %v", err)
+	}
+	second := h.storeUploadedContent(t.Context(), &uploadTarget{
 		TargetDir: dir,
 		FileName:  "same.txt",
 	}, "same.txt", strings.NewReader("second"))
@@ -622,9 +642,6 @@ func TestHandlerUploadSerializesSameDestination(t *testing.T) {
 		t.Fatalf("expected concurrent upload to fail generically, got %+v", second)
 	}
 
-	if _, err := firstWriter.Write([]byte("first")); err != nil {
-		t.Fatalf("write first upload: %v", err)
-	}
 	closeFirst()
 
 	first := <-firstDone
@@ -646,12 +663,12 @@ func TestHandlerOneTimeUploadAllowsUploadWithoutDownload(t *testing.T) {
 	if err := os.Mkdir(dropDir, 0o700); err != nil {
 		t.Fatalf("mkdir drop: %v", err)
 	}
-	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(dir, []string{"drop"})
+	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(testTree(t, dir), []string{"drop"})
 	if err != nil {
 		t.Fatalf("resolve one-time upload dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeUploadDirs = oneTimeUploadDirs
 
 	content := "payload"
@@ -691,12 +708,12 @@ func TestHandlerOneTimeUploadUsesHashNameWithoutExtension(t *testing.T) {
 	if err := os.Mkdir(dropDir, 0o700); err != nil {
 		t.Fatalf("mkdir drop: %v", err)
 	}
-	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(dir, []string{"drop"})
+	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(testTree(t, dir), []string{"drop"})
 	if err != nil {
 		t.Fatalf("resolve one-time upload dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeUploadDirs = oneTimeUploadDirs
 
 	content := "payload without extension"
@@ -727,12 +744,12 @@ func TestHandlerOneTimeUploadAllowsSameOriginalNameWithDifferentHash(t *testing.
 	if err := os.WriteFile(existing, []byte("original"), 0o600); err != nil {
 		t.Fatalf("write existing file: %v", err)
 	}
-	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(dir, []string{"drop"})
+	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(testTree(t, dir), []string{"drop"})
 	if err != nil {
 		t.Fatalf("resolve one-time upload dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadOverwrite = true
 	h.OneTimeUploadDirs = oneTimeUploadDirs
 
@@ -767,12 +784,12 @@ func TestHandlerOneTimeUploadRejectsDuplicateSHA256(t *testing.T) {
 	if err := os.Mkdir(dropDir, 0o700); err != nil {
 		t.Fatalf("mkdir drop: %v", err)
 	}
-	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(dir, []string{"drop"})
+	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(testTree(t, dir), []string{"drop"})
 	if err != nil {
 		t.Fatalf("resolve one-time upload dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeUploadDirs = oneTimeUploadDirs
 
 	content := "duplicate payload"
@@ -808,12 +825,12 @@ func TestHandlerOneTimeUploadRespectsMaxBytes(t *testing.T) {
 	if err := os.Mkdir(dropDir, 0o700); err != nil {
 		t.Fatalf("mkdir drop: %v", err)
 	}
-	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(dir, []string{"drop"})
+	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(testTree(t, dir), []string{"drop"})
 	if err != nil {
 		t.Fatalf("resolve one-time upload dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeUploadDirs = oneTimeUploadDirs
 	h.UploadMaxBytes = 4
 
@@ -838,7 +855,7 @@ func TestHandlerUploadSingleFileFromURLPath(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "uploads"), 0o700); err != nil {
 		t.Fatalf("mkdir uploads: %v", err)
 	}
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 1024 * 1024
 
@@ -869,7 +886,7 @@ func TestHandlerUploadSingleFileFromURLPath(t *testing.T) {
 
 func TestHandlerUploadSingleFileFromURLPathMissingParent(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 
 	req := newRawUploadRequest("/uploads/missing.txt", "one")
@@ -883,7 +900,7 @@ func TestHandlerUploadSingleFileFromURLPathMissingParent(t *testing.T) {
 
 func TestHandlerUploadRespectsFilterAndHtaccessBlock(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.FilterGlobs = []string{"*.log"}
 
@@ -916,7 +933,7 @@ func TestHandlerUploadRespectsFilterAndHtaccessBlock(t *testing.T) {
 
 func TestHandlerUploadRequiresAuth(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.Username = "user"
 	h.Password = "pass"
@@ -932,7 +949,7 @@ func TestHandlerUploadRequiresAuth(t *testing.T) {
 
 func TestHandlerUploadDisabled(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 
 	req := newUploadRequest(t, "/", []uploadFixture{{Name: "first.txt", Content: "one"}})
 	rr := httptest.NewRecorder()
@@ -945,7 +962,7 @@ func TestHandlerUploadDisabled(t *testing.T) {
 
 func TestHandlerUploadMaxBytesLimit(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 8
 
@@ -965,7 +982,7 @@ func TestHandlerUploadFailedOverwritePreservesExistingFile(t *testing.T) {
 		t.Fatalf("write existing file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.UploadOverwrite = true
 	h.UploadMaxBytes = 4
@@ -989,7 +1006,7 @@ func TestHandlerUploadFailedOverwritePreservesExistingFile(t *testing.T) {
 
 func TestHandlerUploadUnlimitedWhenMaxBytesZero(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 0
 
@@ -1012,7 +1029,7 @@ func TestHandlerUploadRootAllowedWhenServeDirHasDotPathSegment(t *testing.T) {
 		t.Fatalf("create served dir: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 1024 * 1024
 

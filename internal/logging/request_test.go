@@ -10,6 +10,23 @@ import (
 	"testing"
 )
 
+func TestResponseByteCountPastTwoGiB(t *testing.T) {
+	w := NewResponseWriter(httptest.NewRecorder())
+	w.Size = 1<<31 - 1
+	if n, err := w.Write([]byte("ok")); n != 2 || err != nil {
+		t.Fatalf("write returned %d, %v", n, err)
+	}
+	if int64(w.Size) != 1<<31+1 {
+		t.Fatalf("accumulated byte count %d", w.Size)
+	}
+	var buf bytes.Buffer
+	r := httptest.NewRequest("GET", "/large", nil)
+	LogRequest(log.New(&buf, "", 0), r, w.Size, w.StatusCode)
+	if !strings.HasSuffix(buf.String(), `"GET /large HTTP/1.1" 200 2147483649`+"\n") {
+		t.Fatalf("wrong CLF count: %q", buf.String())
+	}
+}
+
 func TestLogRequestNoProxyUsesRemoteAddress(t *testing.T) {
 	var buf bytes.Buffer
 	logger := log.New(&buf, "", 0)
@@ -93,6 +110,7 @@ func TestSplitRemoteHost(t *testing.T) {
 	}{
 		{name: "ipv4", in: "192.0.2.1:8080", want: "192.0.2.1"},
 		{name: "ipv6", in: "[2001:db8::1]:8443", want: "2001:db8::1"},
+		{name: "ipv6 host only", in: "2001:db8::1", want: "2001:db8::1"},
 		{name: "host-only", in: "localhost", want: "localhost"},
 	}
 
@@ -100,6 +118,26 @@ func TestSplitRemoteHost(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := splitRemoteHost(tc.in); got != tc.want {
 				t.Fatalf("splitRemoteHost(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLogRequestPreservesRecordBoundaries(t *testing.T) {
+	for _, header := range []string{"X-Forwarded-For", "X-Real-IP"} {
+		t.Run(header, func(t *testing.T) {
+			var buf bytes.Buffer
+			req := httptest.NewRequest("GET", "/search", nil)
+			req.RemoteAddr = "192.0.2.5:8080"
+			req.Header.Set(header, "unknown proxy")
+			req.URL.RawQuery = "q=\"notes\"\tand\nmore"
+			LogRequestWithProxyHeaders(log.New(&buf, "", 0), req, 0, 200, true)
+			line := strings.TrimSuffix(buf.String(), "\n")
+			if !strings.HasPrefix(line, "192.0.2.5 - - [") || strings.ContainsAny(line, "\r\n\t") {
+				t.Fatalf("invalid client field or record boundary: %q", line)
+			}
+			if !regexp.MustCompile(`"GET /search\?q=(?:[^"\\]|\\.)+ HTTP/1\.1" 200 0$`).MatchString(line) {
+				t.Fatalf("invalid quoted request field: %q", line)
 			}
 		})
 	}

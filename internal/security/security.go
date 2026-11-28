@@ -6,14 +6,15 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode"
 )
 
 type IPChecker struct {
@@ -83,7 +84,9 @@ func CheckBasicAuth(r *http.Request, expectedUsername string, expectedPassword s
 	if !ok {
 		return false
 	}
-	return constantTimeStringEqual(username, expectedUsername) && constantTimeStringEqual(password, expectedPassword)
+	userMatch := constantTimeStringEqual(username, expectedUsername)
+	passMatch := constantTimeStringEqual(password, expectedPassword)
+	return userMatch && passMatch
 }
 
 func constantTimeStringEqual(left string, right string) bool {
@@ -95,97 +98,40 @@ func constantTimeStringEqual(left string, right string) bool {
 }
 
 func AuthCheck(r *http.Request, username, password string) bool {
-	if username != "" && password != "" {
-		return CheckBasicAuth(r, username, password)
+	if username == "" || password == "" {
+		return username == "" && password == ""
 	}
-	return true
+	return CheckBasicAuth(r, username, password)
 }
 
 func CleanRequestPath(urlPath string) (string, error) {
-	decoded := urlPath
-	for i := 0; i < 8; i++ {
-		unescaped, err := url.PathUnescape(decoded)
-		if err != nil {
-			return "", fmt.Errorf("invalid path escape")
-		}
-		if unescaped == decoded {
-			trimmed := strings.TrimPrefix(decoded, "/")
-			cleaned := path.Clean(trimmed)
-			if cleaned == "." {
-				return "", nil
-			}
-			if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-				return "", fmt.Errorf("path traversal detected")
-			}
-			return cleaned, nil
-		}
-		decoded = unescaped
+	// net/http has already unescaped URL.Path. Decoding again changes literal
+	// percent characters in filenames and can address a different file.
+	cleaned := path.Clean(strings.TrimLeft(urlPath, "/"))
+	if cleaned == "." {
+		return "", nil
 	}
-	return "", fmt.Errorf("path is excessively encoded")
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.ContainsRune(cleaned, 0) {
+		return "", fmt.Errorf("path traversal detected")
+	}
+	return cleaned, nil
 }
 
 func IsHtaccessPath(relPath string) bool {
 	if relPath == "" {
 		return false
 	}
-	return path.Base(relPath) == ".htaccess"
+	return strings.EqualFold(path.Base(relPath), ".htaccess")
 }
 
-func checkPathWithinRoot(root string, relPath string) error {
+func (t Tree) checkHardLink(relPath string) error {
 	if relPath == "" {
 		return nil
 	}
 
-	rootAbs, err := filepath.Abs(root)
+	fileInfo, err := t.Stat(relPath)
 	if err != nil {
-		return err
-	}
-	fullPath := filepath.Join(rootAbs, filepath.FromSlash(relPath))
-	fullAbs, err := filepath.Abs(fullPath)
-	if err != nil {
-		return err
-	}
-
-	if _, err := os.Lstat(fullAbs); err != nil {
-		if os.IsNotExist(err) {
-			// If a file doesn't exist we want a 404, not a 403.
-			return nil
-		}
-		return err
-	}
-
-	resolved, err := filepath.EvalSymlinks(fullAbs)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-
-	if rootAbs == string(filepath.Separator) {
-		return nil
-	}
-
-	if resolved == rootAbs {
-		return nil
-	}
-
-	if !strings.HasPrefix(resolved, rootAbs+string(filepath.Separator)) {
-		return fmt.Errorf("path escapes root")
-	}
-
-	return nil
-}
-
-func checkHardLink(root string, relPath string) error {
-	if relPath == "" {
-		return nil
-	}
-
-	fullPath := filepath.Join(root, filepath.FromSlash(relPath))
-	fileInfo, err := os.Lstat(fullPath)
-	if err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 			return nil
 		}
 		return err
@@ -204,8 +150,7 @@ func checkHardLink(root string, relPath string) error {
 	return nil
 }
 
-func IsDotFile(dir string, file string) error {
-	_ = dir // Keep signature stable for existing call sites.
+func IsDotFile(file string) error {
 	if file == "" {
 		return nil
 	}
@@ -222,7 +167,7 @@ func IsDotFile(dir string, file string) error {
 	return nil
 }
 
-func IsRequestAuthorized(dir, relPath string, allowInsecure, allowDotFiles bool) bool {
+func (t Tree) IsRequestAuthorized(relPath string, allowDotFiles bool) bool {
 	if relPath == "" {
 		return true
 	}
@@ -231,20 +176,14 @@ func IsRequestAuthorized(dir, relPath string, allowInsecure, allowDotFiles bool)
 		return false
 	}
 
-	if !allowInsecure {
-		if checkPathWithinRoot(dir, relPath) != nil {
-			return false
-		}
-	}
-
 	if !allowDotFiles {
-		if IsDotFile(dir, relPath) != nil {
+		if IsDotFile(relPath) != nil {
 			return false
 		}
 	}
 
-	if !allowInsecure {
-		if checkHardLink(dir, relPath) != nil {
+	if !t.AllowInsecure {
+		if t.checkHardLink(relPath) != nil {
 			return false
 		}
 	}
@@ -253,8 +192,9 @@ func IsRequestAuthorized(dir, relPath string, allowInsecure, allowDotFiles bool)
 }
 
 type SensitiveFile struct {
-	Path string
-	Info os.FileInfo
+	ConfiguredPath string
+	Path           string
+	Info           os.FileInfo
 }
 
 func ResolveSensitiveFiles(files []string) ([]SensitiveFile, error) {
@@ -262,82 +202,96 @@ func ResolveSensitiveFiles(files []string) ([]SensitiveFile, error) {
 	out := make([]SensitiveFile, 0, len(files))
 
 	for _, file := range files {
-		if strings.TrimSpace(file) == "" {
+		if file == "" {
 			continue
 		}
-		abs, err := filepath.Abs(file)
+		abs, err := AbsoluteConfigPath(file)
 		if err != nil {
 			return nil, err
 		}
 		resolved, err := filepath.EvalSymlinks(abs)
 		if err != nil {
-			resolved = abs
+			return nil, err
 		}
-		info, err := os.Stat(resolved)
+		info, err := os.Stat(abs)
 		if err != nil {
 			return nil, err
 		}
-		if _, ok := seen[resolved]; ok {
+		if _, ok := seen[abs]; ok {
 			continue
 		}
-		seen[resolved] = struct{}{}
-		out = append(out, SensitiveFile{Path: resolved, Info: info})
+		seen[abs] = struct{}{}
+		out = append(out, SensitiveFile{ConfiguredPath: abs, Path: resolved, Info: info})
 	}
 
 	return out, nil
 }
 
-func IsSensitivePath(root, relPath string, sensitive []SensitiveFile) bool {
+func (t Tree) IsSensitivePath(relPath string, sensitive []SensitiveFile) bool {
 	if relPath == "" || len(sensitive) == 0 {
 		return false
 	}
 
-	fullPath := filepath.Join(root, filepath.FromSlash(relPath))
-	info, err := os.Stat(fullPath)
-	if err != nil {
-		return false
+	fullPath := filepath.Join(t.Root.Name(), filepath.FromSlash(relPath))
+	resolved, rel, err := t.Resolve(relPath)
+	var info os.FileInfo
+	if err == nil {
+		info, _ = t.StatResolved(rel)
 	}
-
-	resolved, err := filepath.EvalSymlinks(fullPath)
-	if err != nil {
-		resolved = fullPath
-	}
-
 	for _, file := range sensitive {
-		if resolved == file.Path {
+		if fullPath == file.ConfiguredPath || (resolved != "" && (resolved == file.Path || resolved == file.ConfiguredPath)) {
 			return true
 		}
-		if file.Info != nil && os.SameFile(info, file.Info) {
-			return true
+		if info != nil {
+			if file.Info != nil && os.SameFile(info, file.Info) {
+				return true
+			}
+			// Rotation may replace or retarget a configured file. Protect the
+			// current inode and its aliases as well as the startup inode.
+			if file.ConfiguredPath == "" {
+				continue
+			}
+			current, _ := os.Stat(file.ConfiguredPath)
+			if os.SameFile(info, current) {
+				return true
+			}
+			rootPrefix := strings.TrimSuffix(t.Root.Name(), string(os.PathSeparator)) + string(os.PathSeparator)
+			if rel, ok := strings.CutPrefix(file.ConfiguredPath, rootPrefix); ok {
+				pinned, _ := t.Stat(rel)
+				if os.SameFile(info, pinned) {
+					return true
+				}
+			}
 		}
 	}
 
 	return false
 }
 
-func LoadHtaccessCredentials(root, relPath string, allowInsecure bool) (HtaccessCredentials, bool, error) {
-	startDir := relPath
-	dir := startDir
+func (t Tree) LoadHtaccessCredentials(relPath string) (HtaccessCredentials, bool, error) {
+	dir := relPath
+	external := relPath != "" && !filepath.IsLocal(relPath)
 	if dir == "." {
 		dir = ""
 	}
 
 	for {
-		htRel := ".htaccess"
-		if dir != "" {
-			htRel = path.Join(dir, ".htaccess")
+		_, parent, err := t.Resolve(dir)
+		var entry os.FileInfo
+		if err == nil {
+			entry, err = t.LstatResolved(filepath.Join(parent, ".htaccess"))
 		}
-
-		htFull := filepath.Join(root, filepath.FromSlash(htRel))
-		info, err := os.Stat(htFull)
-		if err == nil && !info.IsDir() {
-			if !allowInsecure {
-				if err := checkPathWithinRoot(root, htRel); err != nil {
+		if err == nil {
+			htRel := path.Join(dir, ".htaccess")
+			if entry.Mode()&os.ModeSymlink != 0 {
+				// The policy entry exists. A broken target must fail closed
+				// instead of inheriting more permissive credentials.
+				entry, err = t.Stat(htRel)
+				if err != nil {
 					return HtaccessCredentials{}, true, err
 				}
 			}
-
-			creds, err := parseHtaccessFile(htFull)
+			creds, err := t.readHtaccess(htRel, entry)
 			if err != nil {
 				return HtaccessCredentials{}, true, err
 			}
@@ -353,6 +307,21 @@ func LoadHtaccessCredentials(root, relPath string, allowInsecure bool) (Htaccess
 		if dir == "" {
 			break
 		}
+		if external {
+			// Walk the canonical target's actual ancestors, including a
+			// policy at the filesystem root. path.Dir("..") would incorrectly
+			// jump back into the serving directory.
+			full := filepath.Join(t.Root.Name(), dir)
+			parent := filepath.Dir(full)
+			if parent == full {
+				break
+			}
+			dir, err = filepath.Rel(t.Root.Name(), parent)
+			if err != nil {
+				return HtaccessCredentials{}, true, err
+			}
+			continue
+		}
 		dir = path.Dir(dir)
 		if dir == "." {
 			dir = ""
@@ -362,13 +331,33 @@ func LoadHtaccessCredentials(root, relPath string, allowInsecure bool) (Htaccess
 	return HtaccessCredentials{}, false, nil
 }
 
-func parseHtaccessFile(filePath string) (HtaccessCredentials, error) {
-	file, err := os.Open(filePath)
+func (t Tree) readHtaccess(relPath string, expected os.FileInfo) (HtaccessCredentials, error) {
+	if !expected.Mode().IsRegular() {
+		return HtaccessCredentials{}, fmt.Errorf(".htaccess is not a regular file")
+	}
+	_, resolvedRel, err := t.Resolve(relPath)
+	if err != nil {
+		return HtaccessCredentials{}, err
+	}
+	if !IsHtaccessPath(resolvedRel) {
+		return HtaccessCredentials{}, fmt.Errorf("credential source must be named .htaccess")
+	}
+	file, err := t.OpenResolved(resolvedRel)
 	if err != nil {
 		return HtaccessCredentials{}, err
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return HtaccessCredentials{}, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(info, expected) {
+		return HtaccessCredentials{}, fmt.Errorf(".htaccess changed during authorization")
+	}
+	return parseHtaccess(file)
+}
 
+func parseHtaccess(file io.Reader) (HtaccessCredentials, error) {
 	var creds HtaccessCredentials
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
@@ -401,15 +390,14 @@ func parseHtaccessFile(filePath string) (HtaccessCredentials, error) {
 }
 
 func splitKeyValue(line string) (string, string) {
-	if parts := strings.SplitN(line, ":", 2); len(parts) == 2 {
-		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	line = strings.TrimSpace(line)
+	end := strings.IndexFunc(line, func(r rune) bool { return r == ':' || r == '=' || unicode.IsSpace(r) })
+	if end < 1 {
+		return "", ""
 	}
-	if parts := strings.SplitN(line, "=", 2); len(parts) == 2 {
-		return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	value := strings.TrimSpace(line[end:])
+	if len(value) > 0 && (value[0] == ':' || value[0] == '=') {
+		value = strings.TrimSpace(value[1:])
 	}
-	fields := strings.Fields(line)
-	if len(fields) >= 2 {
-		return fields[0], strings.Join(fields[1:], " ")
-	}
-	return "", ""
+	return line[:end], value
 }

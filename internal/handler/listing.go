@@ -9,6 +9,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"serv/internal/logging"
@@ -24,14 +25,15 @@ type dirEntry struct {
 }
 
 type dirListingData struct {
-	Title         string
-	Path          string
-	ParentHref    string
-	HasParent     bool
-	Entries       []dirEntry
-	GeneratedAt   string
-	UploadEnabled bool
-	ShowListing   bool
+	Title           string
+	Path            string
+	ParentHref      string
+	HasParent       bool
+	Entries         []dirEntry
+	GeneratedAt     string
+	UploadEnabled   bool
+	BatchOverwrites bool
+	ShowListing     bool
 }
 
 var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doctype html>
@@ -385,6 +387,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
       var submit = document.getElementById("upload-submit");
       var status = document.getElementById("upload-status");
       var results = document.getElementById("upload-results");
+      var selectionVersion = 0;
 
       function renderResults(files) {
         results.innerHTML = "";
@@ -417,15 +420,31 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
         if (basePath.slice(-1) !== "/") {
           basePath += "/";
         }
-        return basePath + encodeURIComponent(fileName);
+        return window.location.origin + basePath + encodeURIComponent(fileName);
       }
 
       async function upload(files) {
+        if (submit.disabled) {
+          return;
+        }
+        var version = ++selectionVersion;
         if (!files || files.length === 0) {
           setSelectionMessage(files);
           return;
         }
 
+        files = Array.from(files);
+        {{if .ShowListing}}
+        var names = new Set();
+        for (var file of files) {
+          if (names.has(file.name)) {
+            results.textContent = "";
+            status.textContent = "Two selected files have the same name: " + file.name + ". Rename one and try again.";
+            return;
+          }
+          names.add(file.name);
+        }
+        {{end}}
         submit.disabled = true;
         zone.classList.add("uploading");
         status.textContent = "Uploading 0/" + files.length + " file(s)...";
@@ -435,15 +454,34 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
           var uploaded = 0;
           var failed = 0;
           var fileResults = [];
-
-          for (var i = 0; i < files.length; i++) {
-            var file = files[i];
-            status.textContent = "Uploading " + (i + 1) + "/" + files.length + " file(s)...";
+          var groups = Array.from(files, function (file) { return [file]; });
+          {{if .BatchOverwrites}}
+          // Stage all target versions together, including names the destination
+          // filesystem may treat as aliases.
+          if (files.length > 1) {
+            groups = [Array.from(files)];
+          }
+          {{end}}
+          for (var i = 0; i < groups.length; i++) {
+            var group = groups[i];
+            var body = group[0];
+            var url = buildUploadURL(body.name);
+            if (group.length > 1) {
+              body = new FormData();
+              for (var item of group) {
+                body.append("files", item, item.name);
+              }
+              url = buildUploadURL("");
+              status.textContent = "Uploading " + group.length + " files...";
+            } else {
+              status.textContent = "Uploading " + (i + 1) + "/" + files.length + " file(s)...";
+            }
 
             try {
-              var response = await fetch(buildUploadURL(file.name), {
+              var response = await fetch(url, {
                 method: "POST",
-                body: file
+                redirect: "error",
+                body: body
               });
               var text = await response.text();
               var payload = null;
@@ -454,33 +492,27 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
               }
 
               if (!payload || !payload.files || payload.files.length === 0) {
-                fileResults.push({
-                  name: file.name,
-                  status: "error",
-                  message: "upload failed (HTTP " + response.status + ")"
-                });
-                failed++;
-                continue;
+                throw new Error("upload failed (HTTP " + response.status + ")");
               }
 
               uploaded += payload.uploaded || 0;
               failed += payload.failed || 0;
-              fileResults.push(payload.files[0]);
+              fileResults = fileResults.concat(payload.files);
             } catch (err) {
-              fileResults.push({
-                name: file.name,
-                status: "error",
-                message: err.message || "upload failed"
-              });
-              failed++;
+              for (var item of group) {
+                fileResults.push({name: item.name, status: "error", message: err.message || "upload failed"});
+              }
+              failed += group.length;
             }
           }
 
           renderResults(fileResults);
           status.textContent = "Uploaded " + uploaded + ", failed " + failed + ".";
-          if (uploaded > 0) {
+          if (uploaded > 0 && failed === 0) {
             setTimeout(function () {
-              window.location.reload();
+              if (version === selectionVersion) {
+                window.location.reload();
+              }
             }, 600);
           }
         } catch (err) {
@@ -497,6 +529,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
       });
 
       input.addEventListener("change", function () {
+        selectionVersion++;
         setSelectionMessage(input.files);
       });
 
@@ -525,20 +558,20 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
 </body>
 </html>`))
 
-func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, fullPath string, relPath string, ac bool) {
+func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, opened *openedPath, relPath string, ac bool) {
 	if !strings.HasSuffix(r.URL.Path, "/") {
-		target := r.URL.Path + "/"
-		if r.URL.RawQuery != "" {
-			target += "?" + r.URL.RawQuery
+		target := url.URL{Path: "/", RawQuery: r.URL.RawQuery}
+		if relPath != "" {
+			target.Path += relPath + "/"
 		}
-		http.Redirect(rw, r, target, http.StatusMovedPermanently)
+		http.Redirect(rw, r, target.String(), http.StatusMovedPermanently)
 		h.logRequest(r, rw)
 		return
 	}
-
-	entries, err := os.ReadDir(fullPath)
-	if err != nil {
-		h.logAndReturnError(rw, r, ac, "500 internal server error", http.StatusInternalServerError)
+	if r.Method == http.MethodHead {
+		rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+		rw.WriteHeader(http.StatusOK)
+		h.logRequest(r, rw)
 		return
 	}
 
@@ -546,35 +579,62 @@ func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, fullPath
 	if len(filters) == 0 {
 		filters = security.DefaultEntryFilters()
 	}
-	hideListing := h.isOneTimeUploadDir(fullPath)
-	listing := make([]dirEntry, 0, len(entries))
+	hideListing := h.isOneTimeUploadDir(opened.fullPath)
+	var listing []dirEntry
 	if !hideListing {
-		for _, entry := range entries {
-			name := entry.Name()
+		names, err := opened.file.Readdirnames(-1)
+		if err != nil {
+			h.logAndReturnError(rw, r, ac, "500 internal server error", http.StatusInternalServerError)
+			return
+		}
+		listing = make([]dirEntry, 0, len(names))
+		hardlinks := security.HardlinkDirectory{Dir: opened.resolvedRel}
+		spellings := security.SpellingChecks{Context: r.Context()}
+		if len(h.FilterGlobs) != 0 {
+			spellings.UseListing(opened.resolvedRel, names)
+		}
+		for _, name := range names {
 			entryRel := name
 			if relPath != "" {
 				entryRel = path.Join(relPath, name)
 			}
 			entryCtx := security.EntryContext{
-				Dir:           h.Dir,
+				Tree:          h.Tree,
 				RelPath:       entryRel,
 				Name:          name,
-				AllowInsecure: h.AllowInsecure,
 				AllowDotFiles: h.AllowDotFiles,
 				Sensitive:     h.Sensitive,
 				FilterGlobs:   h.FilterGlobs,
+				Hardlinks:     &hardlinks,
+				Spellings:     &spellings,
 			}
 			if !security.ApplyEntryFilters(filters, &entryCtx) {
 				continue
 			}
-			info, err := entry.Info()
+			info, err := h.LstatResolved(path.Join(opened.resolvedRel, name))
 			if err != nil {
 				continue
 			}
-			href := path.Join(r.URL.Path, url.PathEscape(name))
+			if info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink > 1 &&
+				h.pathInDirs(opened.fullPath, h.OneTimeDownloadDirs, true) {
+				continue
+			}
+			if info.Mode()&os.ModeSymlink != 0 && (len(h.OneTimeUploadDirs) != 0 || len(h.OneTimeDownloadDirs) != 0) {
+				fullPath, resolved, _, err := h.resolveTransferPath(entryRel)
+				if err != nil {
+					continue
+				}
+				if h.isOneTimeUploadDir(fullPath) {
+					target, err := h.StatResolved(resolved)
+					if err != nil || !target.IsDir() {
+						continue
+					}
+				}
+			}
+			href := path.Join(r.URL.EscapedPath(), url.PathEscape(name))
 			iconClass := "file"
 			size := formatBytes(info.Size())
-			if entry.IsDir() {
+			if info.IsDir() {
 				name += "/"
 				href += "/"
 				iconClass = "dir"
@@ -597,20 +657,25 @@ func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, fullPath
 		if leftDir != rightDir {
 			return leftDir
 		}
-		return strings.ToLower(listing[i].Name) < strings.ToLower(listing[j].Name)
+		left, right := strings.ToLower(listing[i].Name), strings.ToLower(listing[j].Name)
+		if left == right {
+			return listing[i].Name < listing[j].Name
+		}
+		return left < right
 	})
 
 	data := dirListingData{
-		Title:         "Index of " + r.URL.Path,
-		Path:          r.URL.Path,
-		Entries:       listing,
-		GeneratedAt:   time.Now().Format("Jan 02, 2006 15:04"),
-		UploadEnabled: h.UploadEnabled || hideListing,
-		ShowListing:   !hideListing,
+		Title:           "Index of " + r.URL.Path,
+		Path:            r.URL.Path,
+		Entries:         listing,
+		GeneratedAt:     time.Now().Format("Jan 02, 2006 15:04"),
+		UploadEnabled:   h.UploadEnabled || hideListing,
+		BatchOverwrites: h.UploadOverwrite && !hideListing,
+		ShowListing:     !hideListing,
 	}
 
 	if r.URL.Path != "/" && !hideListing {
-		parent := path.Dir(strings.TrimSuffix(r.URL.Path, "/"))
+		parent := path.Dir(strings.TrimSuffix(r.URL.EscapedPath(), "/"))
 		if parent == "." {
 			parent = "/"
 		}

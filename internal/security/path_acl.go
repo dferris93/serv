@@ -1,8 +1,21 @@
 package security
 
-import "strings"
+import (
+	"errors"
+	"io"
+	"path"
+	"slices"
+	"strings"
+	"syscall"
+)
 
 type PathACLReason string
+
+const UploadTempPrefix = ".serv-upload-"
+
+func IsUploadTempName(name string) bool {
+	return len(name) >= len(UploadTempPrefix) && strings.EqualFold(name[:len(UploadTempPrefix)], UploadTempPrefix)
+}
 
 const (
 	PathACLAllowed   PathACLReason = ""
@@ -10,29 +23,168 @@ const (
 	PathACLSensitive PathACLReason = "sensitive"
 	PathACLFiltered  PathACLReason = "filtered"
 	PathACLDotfile   PathACLReason = "dotfile"
+	PathACLTemporary PathACLReason = "temporary"
+	PathACLHardlink  PathACLReason = "ambiguous hardlink"
 )
 
 type PathACLContext struct {
-	Dir           string
+	Tree
 	RelPath       string
 	Name          string
 	AllowDotFiles bool
 	Sensitive     []SensitiveFile
 	FilterGlobs   []string
+	Hardlinks     *HardlinkDirectory
+	Spellings     *SpellingChecks
 }
 
 func EvaluatePathACL(ctx PathACLContext) PathACLReason {
+	_, resolvedRel, aliases, _ := ctx.ResolveLinks(ctx.RelPath)
+	return EvaluateResolvedPathACL(ctx, resolvedRel, aliases)
+}
+
+func EvaluateResolvedPathACL(ctx PathACLContext, resolvedRel string, aliases []string) PathACLReason {
+	if len(ctx.FilterGlobs) != 0 {
+		checks := ctx.Spellings
+		if checks == nil {
+			checks = &SpellingChecks{}
+		}
+		// On filesystems with equivalent names, the spelling in the URL or
+		// symlink may differ from the name against which the glob was written.
+		// Resolve every existing component, including the parent of new uploads.
+		var verifiedAliases []string
+		_, verifiedRel, err := ctx.resolve(ctx.RelPath, &verifiedAliases, checks)
+		if errors.Is(err, errUnverifiedSpelling) || (resolvedRel != "" &&
+			(err != nil || verifiedRel != resolvedRel || !slices.Equal(aliases, verifiedAliases))) {
+			return PathACLFiltered
+		}
+	}
+	if reason := evaluatePathName(ctx); reason != PathACLAllowed {
+		return reason
+	}
+	requested := ctx.RelPath
+	ctx.Name = ""
+	for _, alias := range aliases {
+		if alias == requested {
+			continue
+		}
+		ctx.RelPath = alias
+		if reason := evaluatePathName(ctx); reason != PathACLAllowed {
+			return reason
+		}
+	}
+	if resolvedRel != "" && resolvedRel != "." && resolvedRel != requested {
+		ctx.RelPath = resolvedRel
+		if reason := evaluatePathName(ctx); reason != PathACLAllowed {
+			return reason
+		}
+	}
+	if ctx.AllowInsecure && resolvedRel != "" && resolvedRel != "." {
+		return ctx.checkHardlinkAliases(resolvedRel)
+	}
+	return PathACLAllowed
+}
+
+// A directory listing shares one bounded hardlink inventory across entries.
+// Cross-directory hardlinks may have a different auth or one-time policy.
+type HardlinkDirectory struct {
+	Dir     string
+	loaded  bool
+	names   map[[2]uint64][]string
+	reasons map[[2]uint64]PathACLReason
+}
+
+func (ctx PathACLContext) checkHardlinkAliases(rel string) PathACLReason {
+	info, err := ctx.StatResolved(rel)
+	if err != nil || !info.Mode().IsRegular() {
+		return PathACLAllowed
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	if stat.Nlink <= 1 {
+		return PathACLAllowed
+	}
+	parent := path.Dir(rel)
+	index := ctx.Hardlinks
+	if index == nil {
+		index = &HardlinkDirectory{Dir: parent}
+	} else if index.Dir != parent {
+		// A listing must not scan another directory for each symlink entry.
+		return PathACLHardlink
+	}
+	if !index.loaded {
+		index.load(ctx.Tree)
+	}
+	key := [2]uint64{uint64(stat.Dev), uint64(stat.Ino)}
+	names := index.names[key]
+	if uint64(len(names)) != uint64(stat.Nlink) {
+		return PathACLHardlink
+	}
+	if reason, ok := index.reasons[key]; ok {
+		return reason
+	}
+	// Sensitive inodes were already checked. Check each sibling's name too.
+	ctx.Sensitive = nil
+	ctx.Name = ""
+	reason := PathACLAllowed
+	for _, name := range names {
+		ctx.RelPath = path.Join(parent, name)
+		if reason = evaluatePathName(ctx); reason != PathACLAllowed {
+			break
+		}
+	}
+	index.reasons[key] = reason
+	return reason
+}
+
+func (index *HardlinkDirectory) load(tree Tree) {
+	index.loaded = true
+	dir, err := tree.OpenDir(index.Dir)
+	if err != nil {
+		return
+	}
+	defer dir.Close()
+	f, err := dir.Open(".")
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	const maxEntries = 4096
+	names, err := f.Readdirnames(maxEntries + 1)
+	if (err != nil && err != io.EOF) || len(names) > maxEntries {
+		return
+	}
+	index.names = make(map[[2]uint64][]string)
+	index.reasons = make(map[[2]uint64]PathACLReason)
+	for _, name := range names {
+		info, err := dir.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		stat := info.Sys().(*syscall.Stat_t)
+		if stat.Nlink > 1 {
+			key := [2]uint64{uint64(stat.Dev), uint64(stat.Ino)}
+			index.names[key] = append(index.names[key], name)
+		}
+	}
+}
+
+func evaluatePathName(ctx PathACLContext) PathACLReason {
 	// Root requests map to an empty relative path and should not be treated as
 	// dotfile access based on the server's filesystem location.
 	if ctx.RelPath == "" {
 		return PathACLAllowed
 	}
 
-	if IsHtaccessPath(ctx.RelPath) {
-		return PathACLHtaccess
+	for _, component := range strings.Split(ctx.RelPath, "/") {
+		if IsHtaccessPath(component) {
+			return PathACLHtaccess
+		}
+		if IsUploadTempName(component) {
+			return PathACLTemporary
+		}
 	}
 
-	if IsSensitivePath(ctx.Dir, ctx.RelPath, ctx.Sensitive) {
+	if ctx.IsSensitivePath(ctx.RelPath, ctx.Sensitive) {
 		return PathACLSensitive
 	}
 
@@ -44,14 +196,8 @@ func EvaluatePathACL(ctx PathACLContext) PathACLReason {
 		return PathACLFiltered
 	}
 
-	if !ctx.AllowDotFiles {
-		if ctx.Name != "" {
-			if strings.HasPrefix(ctx.Name, ".") {
-				return PathACLDotfile
-			}
-		} else if IsDotFile(ctx.Dir, ctx.RelPath) != nil {
-			return PathACLDotfile
-		}
+	if !ctx.AllowDotFiles && IsDotFile(ctx.RelPath) != nil {
+		return PathACLDotfile
 	}
 
 	return PathACLAllowed

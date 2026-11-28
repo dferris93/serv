@@ -4,6 +4,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -11,7 +12,7 @@ import (
 type ResponseWriter struct {
 	http.ResponseWriter
 	StatusCode int
-	Size       int
+	Size       int64
 	WriteErr   error
 }
 
@@ -26,18 +27,18 @@ func (w *ResponseWriter) WriteHeader(statusCode int) {
 
 func (w *ResponseWriter) Write(data []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(data)
-	w.Size += n
+	w.Size += int64(n)
 	if err != nil && w.WriteErr == nil {
 		w.WriteErr = err
 	}
 	return n, err
 }
 
-func LogRequest(logger *log.Logger, r *http.Request, size int, statusCode int) {
+func LogRequest(logger *log.Logger, r *http.Request, size int64, statusCode int) {
 	LogRequestWithProxyHeaders(logger, r, size, statusCode, false)
 }
 
-func LogRequestWithProxyHeaders(logger *log.Logger, r *http.Request, size int, statusCode int, trustProxyHeaders bool) {
+func LogRequestWithProxyHeaders(logger *log.Logger, r *http.Request, size int64, statusCode int, trustProxyHeaders bool) {
 	currentTime := time.Now().Format("02/Jan/2006:15:04:05 -0700")
 	requestMethod := r.Method
 	requestPath := r.URL.RequestURI()
@@ -48,26 +49,27 @@ func LogRequestWithProxyHeaders(logger *log.Logger, r *http.Request, size int, s
 	clientIP := splitRemoteHost(r.RemoteAddr)
 
 	if trustProxyHeaders {
+		var forwarded string
 		if xForwardedFor := r.Header.Get("X-Forwarded-For"); xForwardedFor != "" {
-			parts := strings.Split(xForwardedFor, ",")
-			clientIP = strings.TrimSpace(parts[0])
-		} else if xRealIP := r.Header.Get("X-Real-IP"); xRealIP != "" {
-			clientIP = strings.TrimSpace(xRealIP)
+			forwarded, _, _ = strings.Cut(xForwardedFor, ",")
+		} else {
+			forwarded = r.Header.Get("X-Real-IP")
+		}
+		if ip := net.ParseIP(strings.TrimSpace(forwarded)); ip != nil {
+			clientIP = ip.String()
 		}
 	}
 	if clientIP == "" {
 		clientIP = "-"
 	}
 
-	logger.Printf("%s - - [%s] \"%s %s %s\" %d %d", clientIP, currentTime, requestMethod, requestPath, httpVersion, statusCode, size)
+	requestLine := strconv.Quote(requestMethod + " " + requestPath + " " + httpVersion)
+	logger.Printf("%s - - [%s] %s %d %d", clientIP, currentTime, requestLine, statusCode, size)
 }
 
 func splitRemoteHost(remoteAddr string) string {
 	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		return host
-	}
-	if idx := strings.LastIndex(remoteAddr, ":"); idx != -1 {
-		return remoteAddr[:idx]
 	}
 	return remoteAddr
 }

@@ -1,3 +1,5 @@
 module serv
 
-go 1.21.3
+go 1.25.0
+
+require golang.org/x/sys v0.45.0

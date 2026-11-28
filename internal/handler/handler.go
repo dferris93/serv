@@ -1,21 +1,24 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
+	"syscall"
 
 	"serv/internal/logging"
 	"serv/internal/security"
 )
 
 type Handler struct {
-	Dir                 string
-	AllowInsecure       bool
+	security.Tree
+	uploadOrigin        http.CrossOriginProtection
 	AllowDotFiles       bool
 	AllowedIPs          security.IPChecker
 	Sensitive           []security.SensitiveFile
@@ -34,20 +37,68 @@ type Handler struct {
 	TrustProxyHeaders   bool
 	Logger              *log.Logger
 
-	oneTimeMu     sync.Mutex
-	oneTimeActive map[string]struct{}
+	duplicates     duplicateIndex
+	protectLogOnce sync.Once
+	transferMu     sync.Mutex
+	transferActive map[string]struct{}
+}
 
-	uploadMu     sync.Mutex
-	uploadActive map[string]struct{}
+func (h *Handler) claimTransfer(key string) bool {
+	h.transferMu.Lock()
+	defer h.transferMu.Unlock()
+	if _, ok := h.transferActive[key]; ok {
+		return false
+	}
+	if h.transferActive == nil {
+		h.transferActive = make(map[string]struct{})
+	}
+	h.transferActive[key] = struct{}{}
+	return true
+}
+
+func (h *Handler) releaseTransfer(key string) {
+	h.transferMu.Lock()
+	defer h.transferMu.Unlock()
+	delete(h.transferActive, key)
+}
+
+// Protect the open log inode even if the log was rotated after opening or
+// stdout was redirected into the served tree.
+func (h *Handler) protectLogFile() {
+	if h.Logger == nil {
+		return
+	}
+	f, ok := h.Logger.Writer().(*os.File)
+	if !ok {
+		return
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	for _, protected := range h.Sensitive {
+		if os.SameFile(protected.Info, info) {
+			return
+		}
+	}
+	h.Sensitive = append(slices.Clip(h.Sensitive), security.SensitiveFile{Info: info})
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	rw := logging.NewResponseWriter(w)
+	h.protectLogOnce.Do(h.protectLogFile)
+	policy := &responsePolicy{ResponseWriter: w, private: r.Header.Get("Authorization") != "" ||
+		h.AllowedIPs.Enabled() || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) ||
+		(r.Method != http.MethodGet && r.Method != http.MethodHead)}
+	rw := logging.NewResponseWriter(policy)
+
+	if r.Method == http.MethodPost && h.uploadOrigin.Check(r) != nil {
+		h.logAndReturnError(rw, r, true, "cross-origin upload forbidden", http.StatusForbidden)
+		return
+	}
 
 	ctx := security.RequestContext{
 		Req:           r,
-		Dir:           h.Dir,
-		AllowInsecure: h.AllowInsecure,
+		Tree:          h.Tree,
 		AllowDotFiles: h.AllowDotFiles,
 		AllowedIPs:    h.AllowedIPs,
 		Sensitive:     h.Sensitive,
@@ -62,6 +113,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if result := security.RunRequestChecks(checks, &ctx); result != nil {
 		h.logAndReturnError(rw, r, result.Auth, result.Public, result.Status)
 		return
+	}
+	if r.Method == http.MethodPost && (len(h.OneTimeUploadDirs) != 0 || len(h.OneTimeDownloadDirs) != 0) {
+		if _, _, _, err := h.resolveTransferPath(ctx.RelPath); err != nil {
+			h.logAndReturnError(rw, r, ctx.Authed, "404 not found", http.StatusNotFound)
+			return
+		}
 	}
 
 	if url, ok := h.Redirects[r.URL.Path]; ok {
@@ -82,70 +139,144 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fullPath := filepath.Join(h.Dir, filepath.FromSlash(ctx.RelPath))
-	info, err := os.Stat(fullPath)
+	opened, err := h.openAuthorizedPath(r.Context(), ctx.RelPath)
 	if err != nil {
 		h.logAndReturnError(rw, r, ctx.Authed, "404 not found", http.StatusNotFound)
 		return
 	}
+	defer opened.file.Close()
 
-	if !info.IsDir() && h.isOneTimeUploadPath(fullPath) {
+	if requestNeedsDirectory(r.URL.Path) && !opened.info.IsDir() {
 		h.logAndReturnError(rw, r, ctx.Authed, "404 not found", http.StatusNotFound)
 		return
 	}
-
-	for key, value := range h.Headers {
-		rw.Header().Set(key, value)
+	if !h.checkOpenedAuth(rw, r, ctx.RelPath, opened.resolvedRel) {
+		return
 	}
 
-	if info.IsDir() {
-		indexFile := filepath.Join(fullPath, "index.html")
-		if !h.isOneTimeUploadDir(fullPath) {
-			if _, err := os.Stat(indexFile); err == nil {
-				indexRel := "index.html"
-				if ctx.RelPath != "" {
-					indexRel = path.Join(ctx.RelPath, "index.html")
-				}
-				file, indexInfo, err := h.openAuthorizedFile(indexRel)
-				if err != nil {
-					h.serveDir(rw, r, fullPath, ctx.RelPath, ctx.Authed)
+	if opened.info.IsDir() {
+		if h.isOneTimeUploadDir(opened.fullPath) || h.pathInDirs(opened.fullPath, h.OneTimeDownloadDirs, true) {
+			policy.private = true
+		}
+		if !strings.HasSuffix(r.URL.Path, "/") {
+			h.serveDir(rw, r, opened, ctx.RelPath, ctx.Authed)
+			return
+		}
+		if !h.isOneTimeUploadDir(opened.fullPath) {
+			indexRel := filepath.ToSlash(filepath.Join(ctx.RelPath, "index.html"))
+			index, err := h.openAuthorizedPath(r.Context(), indexRel)
+			if err == nil {
+				defer index.file.Close()
+				if !index.info.IsDir() && !h.isOneTimeUploadPath(index.fullPath) {
+					if h.checkOpenedAuth(rw, r, indexRel, index.resolvedRel) {
+						policy.configured = h.Headers
+						h.serveOpenedFile(rw, r, index, ctx.Authed)
+					}
 					return
 				}
-				defer file.Close()
-				http.ServeContent(rw, r, indexInfo.Name(), indexInfo.ModTime(), file)
-				h.logRequest(r, rw)
-				return
 			}
 		}
-		h.serveDir(rw, r, fullPath, ctx.RelPath, ctx.Authed)
+		policy.configured = h.Headers
+		h.serveDir(rw, r, opened, ctx.RelPath, ctx.Authed)
 		return
 	}
+	policy.configured = h.Headers
+	h.serveOpenedFile(rw, r, opened, ctx.Authed)
+}
 
-	file, openedInfo, err := h.openAuthorizedFile(ctx.RelPath)
-	if err != nil {
-		h.logAndReturnError(rw, r, ctx.Authed, "404 not found", http.StatusNotFound)
+func (h *Handler) checkOpenedAuth(rw *logging.ResponseWriter, r *http.Request, relPath, resolvedRel string) bool {
+	ctx := security.RequestContext{
+		Req: r, Tree: h.Tree, RelPath: relPath,
+		Username: h.Username, Password: h.Password,
+	}
+	result := security.CheckResolvedAuth(&ctx, resolvedRel)
+	if result != nil {
+		h.logAndReturnError(rw, r, result.Auth, result.Public, result.Status)
+		return false
+	}
+	return true
+}
+
+func (h *Handler) serveOpenedFile(rw *logging.ResponseWriter, r *http.Request, opened *openedPath, authed bool) {
+	if h.isOneTimeUploadPath(opened.fullPath) {
+		h.logAndReturnError(rw, r, authed, "404 not found", http.StatusNotFound)
 		return
 	}
-
-	if key, ok := h.oneTimeDownloadKey(fullPath, openedInfo); ok && r.Method == http.MethodGet {
-		h.serveOneTimeDownload(rw, r, fullPath, file, openedInfo, key, ctx.Authed)
-		return
+	for key, value := range h.Headers {
+		switch http.CanonicalHeaderKey(key) {
+		case "Content-Type", "Content-Encoding":
+			rw.Header().Set(key, value)
+		}
 	}
-	defer file.Close()
-
-	http.ServeContent(rw, r, openedInfo.Name(), openedInfo.ModTime(), file)
+	if h.pathInDirs(opened.fullPath, h.OneTimeDownloadDirs, false) {
+		rw.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodGet {
+			if speculativeDownload(r) {
+				h.logAndReturnError(rw, r, authed, "403 forbidden", http.StatusForbidden)
+				return
+			}
+			h.serveOneTimeDownload(rw, r, opened, authed)
+			return
+		}
+	}
+	if opened.info.Size() > maxSnapshotBytes && r.Method == http.MethodGet {
+		delivery := &streamingResponse{ResponseWriter: rw, file: opened}
+		serveFileContent(delivery, r, opened)
+		if delivery.committed && (delivery.changed || delivery.written != delivery.expected) {
+			h.logRequest(r, rw)
+			panic(http.ErrAbortHandler)
+		}
+	} else {
+		serveFileContent(rw, r, opened)
+	}
 	h.logRequest(r, rw)
+}
+
+func speculativeDownload(r *http.Request) bool {
+	for _, header := range []string{"Sec-Purpose", "Purpose", "X-Moz"} {
+		for _, value := range r.Header.Values(header) {
+			for _, purpose := range strings.FieldsFunc(value, func(c rune) bool { return c == ';' || c == ',' }) {
+				switch strings.ToLower(strings.TrimSpace(purpose)) {
+				case "prefetch", "prerender":
+					return true
+				}
+			}
+		}
+	}
+	site, mode := r.Header.Get("Sec-Fetch-Site"), r.Header.Get("Sec-Fetch-Mode")
+	if (site == "cross-site" || site == "same-site") && mode != "" {
+		dest := r.Header.Get("Sec-Fetch-Dest")
+		return mode != "navigate" || (dest != "" && dest != "document")
+	}
+	return false
 }
 
 func methodAllowed(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodPost
 }
 
-func (h *Handler) openAuthorizedFile(relPath string) (*os.File, os.FileInfo, error) {
-	fullPath := filepath.Join(h.Dir, filepath.FromSlash(relPath))
-	file, err := os.Open(fullPath)
+func requestNeedsDirectory(path string) bool {
+	return strings.HasSuffix(path, "/") || strings.HasSuffix(path, "/.") || strings.HasSuffix(path, "/..")
+}
+
+type openedPath struct {
+	file        *os.File
+	info        os.FileInfo
+	fullPath    string
+	resolvedRel string
+}
+
+func (h *Handler) openAuthorizedPath(ctx context.Context, relPath string) (*openedPath, error) {
+	fullPath, resolvedRel, aliases, err := h.resolveTransferPath(relPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
+	}
+	if err := h.checkReadACLs(ctx, relPath, resolvedRel, aliases); err != nil {
+		return nil, err
+	}
+	file, err := h.OpenResolved(resolvedRel)
+	if err != nil {
+		return nil, err
 	}
 
 	closeOnError := true
@@ -157,51 +288,127 @@ func (h *Handler) openAuthorizedFile(relPath string) (*os.File, os.FileInfo, err
 
 	info, err := file.Stat()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if info.IsDir() {
-		return nil, nil, fmt.Errorf("path is a directory")
+	if !info.Mode().IsRegular() && !info.IsDir() {
+		return nil, fmt.Errorf("path is not a regular file or directory")
+	}
+	if info.Mode().IsRegular() {
+		if stat := info.Sys().(*syscall.Stat_t); stat.Nlink > 1 && (!h.AllowInsecure ||
+			h.isOneTimeUploadDir(fullPath) || h.pathInDirs(fullPath, h.OneTimeDownloadDirs, true)) {
+			return nil, fmt.Errorf("hardlink detected")
+		}
+	}
+	for _, sensitive := range h.Sensitive {
+		if sensitive.Info != nil && os.SameFile(info, sensitive.Info) {
+			return nil, fmt.Errorf("path is protected")
+		}
 	}
 
-	if err := h.checkReadACLs(relPath); err != nil {
-		return nil, nil, err
+	currentPath, _, currentAliases, err := h.resolveTransferPath(relPath)
+	if err != nil || currentPath != fullPath || !slices.Equal(currentAliases, aliases) {
+		return nil, fmt.Errorf("path changed during authorization")
 	}
-
-	pathInfo, err := os.Stat(fullPath)
+	pathInfo, err := h.StatResolved(resolvedRel)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if !os.SameFile(info, pathInfo) {
-		return nil, nil, fmt.Errorf("path changed during authorization")
+		return nil, fmt.Errorf("path changed during authorization")
 	}
 
 	closeOnError = false
-	return file, info, nil
+	return &openedPath{file: file, info: info, fullPath: fullPath, resolvedRel: resolvedRel}, nil
 }
 
-func (h *Handler) checkReadACLs(relPath string) error {
-	reason := security.EvaluatePathACL(security.PathACLContext{
-		Dir:           h.Dir,
+func (h *Handler) resolveTransferPath(relPath string) (string, string, []string, error) {
+	full, rel, aliases, err := h.ResolveLinks(relPath)
+	if err != nil {
+		return "", "", nil, err
+	}
+	// Once a path enters a transfer directory, its aliases must stay inside
+	// that same directory. Otherwise the target would get a different policy.
+	for _, dirs := range [][]string{h.OneTimeUploadDirs, h.OneTimeDownloadDirs} {
+		for _, dir := range dirs {
+			if dir == full {
+				info, err := h.LstatResolved(rel)
+				if err != nil || !info.IsDir() {
+					return "", "", nil, fmt.Errorf("configured transfer directory is no longer a directory")
+				}
+				continue
+			}
+			if pathWithinDir(dir, full, true) {
+				continue
+			}
+			if h.transferAlias(dir, full) || h.transferAlias(dir, filepath.Join(h.Root.Name(), relPath)) {
+				return "", "", nil, fmt.Errorf("alias leaves transfer directory")
+			}
+			for _, alias := range aliases {
+				if h.transferAlias(dir, filepath.Join(h.Root.Name(), alias)) {
+					return "", "", nil, fmt.Errorf("alias leaves transfer directory")
+				}
+			}
+		}
+	}
+	return full, rel, aliases, nil
+}
+
+// Recognize alternate filesystem spellings of a configured directory. When
+// policy names disagree, reject the route before either downloading or writing.
+func (h *Handler) transferAlias(dir, name string) bool {
+	if pathWithinDir(dir, name, true) {
+		return true
+	}
+	base := h.Root.Name()
+	scope, err := filepath.Rel(base, dir)
+	if err != nil || !filepath.IsLocal(scope) {
+		return false
+	}
+	relative, err := filepath.Rel(base, name)
+	if err != nil || !filepath.IsLocal(relative) || relative == "." {
+		return false
+	}
+	// Compare the directory at the same depth. Its inode distinguishes an
+	// alternate spelling from two legitimately case-distinct directories.
+	depth := strings.Count(scope, string(filepath.Separator)) + 1
+	parts := strings.SplitN(relative, string(filepath.Separator), depth+1)
+	if len(parts) < depth {
+		return false
+	}
+	candidate := strings.Join(parts[:depth], string(filepath.Separator))
+	expected, err := h.Root.Stat(scope)
+	if err != nil {
+		return false
+	}
+	actual, err := h.Root.Stat(candidate)
+	return err == nil && os.SameFile(expected, actual)
+}
+
+func (h *Handler) checkReadACLs(ctx context.Context, relPath, resolvedRel string, aliases []string) error {
+	reason := security.EvaluateResolvedPathACL(security.PathACLContext{
+		Tree:          h.Tree,
 		RelPath:       relPath,
 		AllowDotFiles: h.AllowDotFiles,
 		Sensitive:     h.Sensitive,
 		FilterGlobs:   h.FilterGlobs,
-	})
+		Spellings:     &security.SpellingChecks{Context: ctx},
+	}, resolvedRel, aliases)
 	if reason != security.PathACLAllowed {
 		return fmt.Errorf("path is not allowed")
-	}
-	if !security.IsRequestAuthorized(h.Dir, relPath, h.AllowInsecure, h.AllowDotFiles) {
-		return fmt.Errorf("path is not authorized")
 	}
 	return nil
 }
 
 func (h *Handler) logAndReturnError(rw *logging.ResponseWriter, r *http.Request, ac bool, errorMsg string, errorCode int) {
-	if !ac {
+	writeRequestError(rw, ac, errorMsg, errorCode)
+	h.logRequest(r, rw)
+}
+
+func writeRequestError(rw *logging.ResponseWriter, ac bool, errorMsg string, errorCode int) {
+	if !ac && errorCode == http.StatusUnauthorized {
 		rw.Header().Set("WWW-Authenticate", `Basic realm="Enter username and password"`)
 	}
 	http.Error(rw, errorMsg, errorCode)
-	h.logRequest(r, rw)
 }
 
 func (h *Handler) logRequest(r *http.Request, rw *logging.ResponseWriter) {

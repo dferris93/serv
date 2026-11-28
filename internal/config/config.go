@@ -3,9 +3,14 @@ package config
 import (
 	"flag"
 	"fmt"
+	"math"
+	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"serv/internal/security"
 )
 
 type Config struct {
@@ -53,6 +58,23 @@ func makeMap(values multiValueFlag) map[string]string {
 		}
 	}
 	return m
+}
+
+func parseHeaders(values multiValueFlag) (map[string]string, error) {
+	headers := make(map[string]string, len(values))
+	for _, input := range values {
+		name, value, found := strings.Cut(input, ":")
+		name = strings.Trim(name, " \t")
+		value = strings.Trim(value, " \t")
+		if !found || name == "" || strings.Trim(name, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%&'*+-.^_`|~") != "" {
+			return nil, fmt.Errorf("invalid -header field name")
+		}
+		if strings.IndexFunc(value, func(r rune) bool { return (r < 0x20 && r != '\t') || r == 0x7f }) >= 0 {
+			return nil, fmt.Errorf("invalid -header field value for %s", name)
+		}
+		headers[http.CanonicalHeaderKey(name)] = value
+	}
+	return headers, nil
 }
 
 func splitCommaList(value string) []string {
@@ -121,8 +143,33 @@ func Parse() (Config, error) {
 	var oneTimeUploadDirsFlag multiValueFlag
 	flag.Var(&oneTimeUploadDirsFlag, "otu", "Directory that accepts one-time uploads and blocks downloads. Can specify multiple.")
 
-	flag.Parse()
+	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
+		return Config{}, err
+	}
+	if flag.NArg() != 0 {
+		return Config{}, fmt.Errorf("unexpected positional arguments; use -dir to select the serving directory")
+	}
+	var emptyFlag string
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "ip", "dir", "username", "password", "cert", "key", "cacert":
+			if f.Value.String() == "" {
+				emptyFlag = f.Name
+			}
+		case "allowedips":
+			if len(splitCommaList(f.Value.String())) == 0 {
+				emptyFlag = f.Name
+			}
+		}
+	})
+	if emptyFlag != "" {
+		return Config{}, fmt.Errorf("-%s requires a nonempty value", emptyFlag)
+	}
 
+	headers, err := parseHeaders(headersFlag)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
 		Port:                *port,
 		ListenIP:            *listenIP,
@@ -137,7 +184,7 @@ func Parse() (Config, error) {
 		AllowInsecure:       *allowInsecure,
 		AllowDotFiles:       *allowDotFiles,
 		AllowedIPs:          splitCommaList(*allowedIPs),
-		Headers:             makeMap(headersFlag),
+		Headers:             headers,
 		Redirects:           makeMap(redirectsFlag),
 		FilterGlobs:         filtersFlag,
 		UploadEnabled:       *uploadEnabled,
@@ -148,17 +195,63 @@ func Parse() (Config, error) {
 		TrustProxyHeaders:   *trustProxyHeaders,
 	}
 
+	if err := Validate(cfg); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 
-func ResolveDir(dir string) (string, error) {
-	cleaned := filepath.Clean(dir)
-	if cleaned == "." || cleaned == "" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", err
+func Validate(cfg Config) error {
+	for _, pattern := range cfg.FilterGlobs {
+		if err := security.ValidateGlob(pattern); err != nil {
+			return fmt.Errorf("invalid -filter %q: %w", pattern, err)
 		}
-		return cwd, nil
 	}
-	return dir, nil
+	for _, dirs := range [][]string{cfg.OneTimeUploadDirs, cfg.OneTimeDownloadDirs} {
+		for _, dir := range dirs {
+			if strings.TrimSpace(dir) == "" {
+				return fmt.Errorf("one-time transfer directory must have a nonempty path")
+			}
+		}
+	}
+	if strings.ContainsAny(cfg.ListenIP, "[]") {
+		host, bracketed := strings.CutPrefix(cfg.ListenIP, "[")
+		host, closed := strings.CutSuffix(host, "]")
+		ip, err := netip.ParseAddr(host)
+		if !bracketed || !closed || err != nil || !ip.Is6() {
+			return fmt.Errorf("brackets in -ip require an IPv6 address")
+		}
+	}
+	if int64(cfg.UploadMaxMB) > math.MaxInt64/(1<<20) {
+		return fmt.Errorf("-uploadmaxmb exceeds the largest supported request size")
+	}
+	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
+		return fmt.Errorf("TLS requires both -cert and -key")
+	}
+	if cfg.ClientCertAuth && (cfg.CertFile == "" || cfg.KeyFile == "" || cfg.CACertFile == "") {
+		return fmt.Errorf("-mtls requires -cert, -key, and -cacert")
+	}
+	if cfg.CACertFile != "" && cfg.CertFile == "" {
+		return fmt.Errorf("-cacert requires -cert and -key")
+	}
+	return nil
+}
+
+func ResolveDir(dir string) (string, error) {
+	abs, err := security.AbsoluteConfigPath(dir)
+	if err != nil {
+		return "", err
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("serving root is not a directory")
+	}
+	return resolved, nil
 }

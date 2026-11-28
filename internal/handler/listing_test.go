@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -11,6 +13,86 @@ import (
 	"testing"
 	"time"
 )
+
+func TestFilteredListingIncludesLateStoredName(t *testing.T) {
+	root := t.TempDir()
+	const cacheLimit = 4096
+	for i := 0; i <= cacheLimit; i++ {
+		name := fmt.Sprintf("item-%04d", i)
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reviewWrite(t, filepath.Join(root, "notes.private"), "hidden")
+	f, err := os.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil || len(names) != cacheLimit+2 {
+		t.Fatalf("inventory: %d names, %v", len(names), err)
+	}
+	// Lookup order varies by filesystem. Select an ordinary name that really
+	// occurs beyond the cache limit in this directory.
+	late := names[cacheLimit]
+	if late == "notes.private" {
+		late = names[cacheLimit+1]
+	}
+	reviewWrite(t, filepath.Join(root, late), "late entry")
+	h := newTestHandler(t, root)
+	h.FilterGlobs = []string{"*.private"}
+	if w := reviewGet(h, "/"+late); w.Code != http.StatusOK || w.Body.String() != "late entry" {
+		t.Fatalf("GET %s: %d %q", late, w.Code, w.Body)
+	}
+	listing := reviewGet(h, "/")
+	if listing.Code != http.StatusOK || !strings.Contains(listing.Body.String(), `href="/`+late+`"`) ||
+		strings.Contains(listing.Body.String(), "notes.private") {
+		t.Fatalf("listing status %d, late name %q missing or filtered name exposed", listing.Code, late)
+	}
+}
+
+func TestUploadFormSubmission(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is required to execute the rendered browser code")
+	}
+	for _, tc := range []struct {
+		name               string
+		oneTime, overwrite bool
+		mode               string
+		files              []string
+	}{
+		{"single", false, true, "raw", []string{"report #1"}},
+		{"ordinary duplicates", false, true, "reject", []string{"a", "a"}},
+		{"case variants", false, true, "multipart", []string{"Report", "report"}},
+		{"normalization variants", false, true, "multipart", []string{"café", "cafe\u0301"}},
+		{"partial batch visible", false, true, "partial", []string{"first", "second"}},
+		{"second upload starts before refresh", false, true, "pending", []string{"first"}},
+		{"create only", false, false, "raw", []string{"Report", "report"}},
+		{"one-time duplicate basenames", true, true, "raw", []string{"a", "a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			h := newTestHandler(t, root)
+			h.UploadEnabled = true
+			h.UploadOverwrite = tc.overwrite
+			if tc.oneTime {
+				h.OneTimeUploadDirs = []string{root}
+			}
+			response := reviewGet(h, "/")
+			if response.Code != http.StatusOK {
+				t.Fatalf("listing returned %d", response.Code)
+			}
+			args := append([]string{filepath.Join("testdata", "upload_form.cjs"), tc.mode}, tc.files...)
+			cmd := exec.Command(node, args...)
+			cmd.Stdin = response.Body
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("running upload form: %v\n%s", err, output)
+			}
+		})
+	}
+}
 
 func TestDirListingRendersEntries(t *testing.T) {
 	dir := t.TempDir()
@@ -35,7 +117,7 @@ func TestDirListingRendersEntries(t *testing.T) {
 	}
 	expectedMod := info.ModTime().Format("Jan 02, 2006 15:04")
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/sub/", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -80,7 +162,7 @@ func TestDirListingRedirectsMissingSlash(t *testing.T) {
 		t.Fatalf("mkdir subdir: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/sub?foo=bar", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -108,7 +190,7 @@ func TestDirListingSortOrder(t *testing.T) {
 		t.Fatalf("write a.txt: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -152,7 +234,7 @@ func TestDirListingHidesSymlinkEscapes(t *testing.T) {
 		t.Skipf("symlink not supported: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -180,7 +262,7 @@ func TestDirListingHidesHardlinks(t *testing.T) {
 		t.Skipf("hardlink not supported: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
@@ -195,7 +277,7 @@ func TestDirListingHidesHardlinks(t *testing.T) {
 
 func TestDirListingUploadUIVisibility(t *testing.T) {
 	dir := t.TempDir()
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rr := httptest.NewRecorder()
@@ -225,12 +307,12 @@ func TestDirListingOneTimeUploadHidesEntriesAndShowsUploadUI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dropDir, "hidden.txt"), []byte("secret"), 0o600); err != nil {
 		t.Fatalf("write hidden file: %v", err)
 	}
-	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(dir, []string{"drop"})
+	oneTimeUploadDirs, err := ResolveOneTimeUploadDirs(testTree(t, dir), []string{"drop"})
 	if err != nil {
 		t.Fatalf("resolve one-time upload dirs: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	h.OneTimeUploadDirs = oneTimeUploadDirs
 
 	req := httptest.NewRequest(http.MethodGet, "/drop/", nil)
@@ -272,7 +354,7 @@ func TestDirListingSnapshot(t *testing.T) {
 		t.Fatalf("chtimes file: %v", err)
 	}
 
-	h := newTestHandler(dir)
+	h := newTestHandler(t, dir)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)

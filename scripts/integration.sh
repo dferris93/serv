@@ -7,25 +7,27 @@ TMP_DIR="$(mktemp -d)"
 SITE_DIR="$TMP_DIR/site"
 TLS_DIR="$SITE_DIR/tls"
 LOG_FILE="$TMP_DIR/serv.log"
-BIN_PATH="${BIN_PATH:-$TMP_DIR/serv}"
-PID_FILE="${PID_FILE:-/tmp/serv-integration.pid}"
+BIN_INPUT="${BIN_PATH:-}"
+BIN_PATH="${BIN_INPUT:-$TMP_DIR/serv}"
+PID_OUTPUT="${PID_FILE:-}"
+PID_STATE="$TMP_DIR/serv.pid"
 SERVER_PID=""
-SERVER_PIDS=()
 SERVER_PORT=""
 UPLOADED_TEST_FILES=()
 
 cleanup() {
-  stop_all_servers
-  cleanup_stale_pid
+  stop_server
   cleanup_uploaded_test_files
-  if [[ -f "${PID_FILE}" ]]; then
-    rm -f "${PID_FILE}"
+  if [[ -n "$PID_OUTPUT" && -L "$PID_OUTPUT" && "$(readlink "$PID_OUTPUT")" == "$PID_STATE" ]]; then
+    rm -f -- "$PID_OUTPUT"
   fi
   if [[ "${KEEP_TMP:-0}" != "1" ]]; then
     rm -rf "${TMP_DIR}"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log() {
   echo "==> $*"
@@ -172,10 +174,9 @@ pick_port() {
 start_server() {
   local port="$1"
   shift
-  SERV_INTEGRATION=1 "${BIN_PATH}" -ip 127.0.0.1 -port "${port}" -dir "${SITE_DIR}" "$@" >"${LOG_FILE}" 2>&1 &
+  "${BIN_PATH}" -ip 127.0.0.1 -port "${port}" -dir "${SITE_DIR}" "$@" >"${LOG_FILE}" 2>&1 &
   SERVER_PID="$!"
-  SERVER_PIDS+=("${SERVER_PID}")
-  printf "%s\n" "${SERVER_PIDS[@]}" >"${PID_FILE}"
+  printf "%s\n" "$SERVER_PID" >"$PID_STATE"
 }
 
 start_server_retry() {
@@ -199,42 +200,13 @@ start_server_retry() {
 }
 
 stop_server() {
-  if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
-    kill "${SERVER_PID}" >/dev/null 2>&1 || true
-    wait "${SERVER_PID}" >/dev/null 2>&1 || true
-  fi
-  SERVER_PID=""
-  rewrite_pid_file
-}
-
-stop_all_servers() {
-  local pid
-  for pid in "${SERVER_PIDS[@]}"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
-      kill "${pid}" >/dev/null 2>&1 || true
-      wait "${pid}" >/dev/null 2>&1 || true
+  if [[ -n "$SERVER_PID" ]]; then
+    if jobs -p | grep -Fxq "$SERVER_PID"; then
+      kill "$SERVER_PID" 2>/dev/null || true
     fi
-  done
-  SERVER_PIDS=()
-  SERVER_PID=""
-  if [[ -f "${PID_FILE}" ]]; then
-    rm -f "${PID_FILE}"
-  fi
-}
-
-rewrite_pid_file() {
-  local live=()
-  local pid
-  for pid in "${SERVER_PIDS[@]}"; do
-    if [[ -n "${pid}" ]] && kill -0 "${pid}" >/dev/null 2>&1; then
-      live+=("${pid}")
-    fi
-  done
-  SERVER_PIDS=("${live[@]}")
-  if [[ "${#SERVER_PIDS[@]}" -gt 0 ]]; then
-    printf "%s\n" "${SERVER_PIDS[@]}" >"${PID_FILE}"
-  elif [[ -f "${PID_FILE}" ]]; then
-    rm -f "${PID_FILE}"
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+    : >"$PID_STATE"
   fi
 }
 
@@ -418,35 +390,47 @@ wait_for_log_contains() {
   fail "expected logs to contain: ${expected}. Logs:\n$(cat "${LOG_FILE}")"
 }
 
-cleanup_stale_pid() {
-  if [[ ! -f "${PID_FILE}" ]]; then
-    return
-  fi
-  local pid
-  while read -r pid; do
-    if [[ -z "${pid}" ]]; then
-      continue
-    fi
-    if [[ ! -d "/proc/${pid}" ]]; then
-      continue
-    fi
-    if tr '\0' '\n' <"/proc/${pid}/environ" 2>/dev/null | grep -q "SERV_INTEGRATION=1"; then
-      kill "${pid}" >/dev/null 2>&1 || true
-    fi
-  done <"${PID_FILE}"
-  rm -f "${PID_FILE}"
-}
-
 main() {
   require_cmd go
   require_cmd curl
   require_cmd openssl
-  cleanup_stale_pid
+  if [[ -n "$BIN_INPUT" && ( ! -f "$BIN_INPUT" || ! -x "$BIN_INPUT" ) ]]; then
+    fail "BIN_PATH must name an existing executable"
+  fi
+  if [[ -n "$BIN_INPUT" && "$BIN_INPUT" != /* ]]; then
+    BIN_PATH="$PWD/$BIN_INPUT"
+  fi
+  if [[ -n "$PID_OUTPUT" ]]; then
+    [[ ! -e "$PID_OUTPUT" && ! -L "$PID_OUTPUT" ]] || fail "PID_FILE already exists"
+    : >"$PID_STATE"
+    ln -s -- "$PID_STATE" "$PID_OUTPUT" || fail "could not publish PID_FILE"
+  fi
 
   setup_site
-  if [[ ! -x "${BIN_PATH}" ]]; then
+  if [[ -z "$BIN_INPUT" ]]; then
     build_binary
   fi
+
+  log "testing startup preserves missing credential source"
+  local missing_credentials="$TMP_DIR/missing-credentials.json"
+  if "$BIN_PATH" -dir "$SITE_DIR" -port -1 -username "file:$missing_credentials" \
+      -password "file:$missing_credentials" -log "$missing_credentials" >"$LOG_FILE" 2>&1; then
+    fail "startup accepted a missing credential source as its access log"
+  fi
+  expect_file_absent "$missing_credentials"
+
+  local diagnostic_input="$TMP_DIR/diagnostic-input.json"
+  local fixture='{"username":"reader","password":"fixture"}'
+  printf '%s\n' "$fixture" >"$diagnostic_input"
+  if "$BIN_PATH" -dir "$SITE_DIR" -username "file:$diagnostic_input" -password "file:$diagnostic_input" \
+      >>"$diagnostic_input" 2>&1; then
+    fail "startup accepted a protected input as its access log"
+  fi
+  expect_file_content "$fixture" "$diagnostic_input"
+  if "$BIN_PATH" -invalid-flag -username="file:$diagnostic_input" 2>>"$diagnostic_input"; then
+    fail "startup accepted an unknown option"
+  fi
+  expect_file_content "$fixture" "$diagnostic_input"
 
   log "testing HTTP"
   local port
@@ -470,7 +454,7 @@ main() {
   expect_status "404" "http://127.0.0.1:${port}/app.log"
   expect_status "403" "http://127.0.0.1:${port}/../hello.txt" --path-as-is
   expect_status "403" "http://127.0.0.1:${port}/%2e%2e/hello.txt" --path-as-is
-  expect_status "403" "http://127.0.0.1:${port}/%252e%252e/hello.txt" --path-as-is
+  expect_status "404" "http://127.0.0.1:${port}/%252e%252e/hello.txt" --path-as-is
   local disabled_upload_source disabled_upload_name disabled_upload_target disabled_upload_response disabled_upload_code
   disabled_upload_source="${TMP_DIR}/upload-disabled-source.txt"
   disabled_upload_name="upload-without-flag.txt"
@@ -495,12 +479,36 @@ main() {
   stop_server
 
   log "testing one-time downloads"
-  start_server_retry -otd otd
+  mkdir "$SITE_DIR/out" "$SITE_DIR/out "
+  printf '%s' keep >"$SITE_DIR/out/report"
+  printf '%s' private >"$SITE_DIR/out /report"
+  if [[ "$SYMLINK_READY" == 1 ]]; then
+    local site_alias="$TMP_DIR/site-link"
+    ln -s "$SITE_DIR" "$site_alias"
+    start_server_retry -dir "$site_alias" -otd "$site_alias/otd" -otu "$site_alias/out "
+  else
+    start_server_retry -otd otd -otu 'out '
+  fi
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
-  expect_body "download once" "http://127.0.0.1:${port}/otd/once.txt"
-  expect_file_absent "${SITE_DIR}/otd/once.txt"
-  expect_status "404" "http://127.0.0.1:${port}/otd/once.txt"
+  expect_body keep "http://127.0.0.1:${port}/out/report"
+  expect_status 404 "http://127.0.0.1:${port}/out%20/report"
+  expect_status 404 "http://127.0.0.1:${port}/otd/once.txt/"
+  expect_status 416 "http://127.0.0.1:${port}/otd/once.txt" -H 'Range: bytes=0-,0-'
+  expect_file_content "download once" "${SITE_DIR}/otd/once.txt"
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    expect_body "download once" "http://127.0.0.1:${port}/otd/once.txt"
+    # The last response bytes can reach curl before post-flush removal finishes.
+    local cleanup_deadline=$((SECONDS + 5))
+    while [[ -e "${SITE_DIR}/otd/once.txt" && $SECONDS -lt $cleanup_deadline ]]; do
+      sleep 0.05
+    done
+    expect_file_absent "${SITE_DIR}/otd/once.txt"
+    expect_status "404" "http://127.0.0.1:${port}/otd/once.txt"
+  else
+    expect_status "503" "http://127.0.0.1:${port}/otd/once.txt"
+    expect_file_content "download once" "${SITE_DIR}/otd/once.txt"
+  fi
   stop_server
 
   log "testing one-time uploads"
@@ -620,13 +628,30 @@ main() {
   unset SERV_AUTH_PASS
 
   log "testing basic auth via file"
-  cat >"${TMP_DIR}/auth.json" <<'EOF'
+  cat >"${SITE_DIR}/auth.json" <<'EOF'
 {"username":"fileuser","password":"filepass"}
 EOF
-  start_server_retry -username "file:${TMP_DIR}/auth.json" -password "file:${TMP_DIR}/auth.json"
+  start_server_retry -username "file:${SITE_DIR}/auth.json" -password "file:${SITE_DIR}/auth.json" -log "${SITE_DIR}/access.log" -upload -uploadoverwrite
   port="${SERVER_PORT}"
   wait_for_status "401" "http://127.0.0.1:${port}/hello.txt"
   expect_body "hello" "http://127.0.0.1:${port}/hello.txt" -u "fileuser:filepass"
+  local conditional_url="http://127.0.0.1:${port}/uploads/conditional" tag
+  expect_status 201 "$conditional_url" -u "fileuser:filepass" -H 'If-None-Match: *' --data-binary before
+  tag="$(curl --fail --silent --head -u "fileuser:filepass" "$conditional_url" | awk 'tolower($1)=="etag:" {sub(/\r$/, "", $2); print $2}')"
+  [[ -n "$tag" ]] || fail "missing entity tag for conditional download"
+  expect_status 201 "$conditional_url" -u "fileuser:filepass" -H "If-Match: $tag" --data-binary after
+  expect_status 412 "$conditional_url" -u "fileuser:filepass" -H "If-Match: $tag" --data-binary stale
+  expect_status 400 "$conditional_url" -u "fileuser:filepass" -H 'Content-Range: bytes 0-0/5' --data-binary x
+  expect_status 415 "$conditional_url" -u "fileuser:filepass" -H 'Content-Encoding: gzip' --data-binary x
+  expect_body after "$conditional_url" -u "fileuser:filepass" -H "If-Range: $tag" -H 'Range: bytes=2-'
+  expect_file_content after "$SITE_DIR/uploads/conditional"
+  for protected in auth.json access.log; do
+    expect_status "404" "http://127.0.0.1:${port}/${protected}" -u "fileuser:filepass"
+    expect_status "404" "http://127.0.0.1:${port}/${protected}" -u "fileuser:filepass" --data-binary "replacement"
+    expect_listing_absent "${protected}" "http://127.0.0.1:${port}/" -u "fileuser:filepass"
+  done
+  expect_file_content '{"username":"fileuser","password":"filepass"}' "${SITE_DIR}/auth.json"
+  grep -q 'GET /hello.txt' "${SITE_DIR}/access.log" || fail "missing access log entry"
   stop_server
 
   log "testing allowed IPs"

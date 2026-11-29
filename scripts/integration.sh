@@ -21,7 +21,9 @@ cleanup() {
   if [[ -n "$PID_OUTPUT" && -L "$PID_OUTPUT" && "$(readlink "$PID_OUTPUT")" == "$PID_STATE" ]]; then
     rm -f -- "$PID_OUTPUT"
   fi
-  if [[ "${KEEP_TMP:-0}" != "1" ]]; then
+  if [[ "${KEEP_TMP:-0}" == "1" ]]; then
+    log "retained test directory: $TMP_DIR"
+  else
     rm -rf "${TMP_DIR}"
   fi
 }
@@ -54,6 +56,10 @@ cleanup_uploaded_test_files() {
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
+}
+
+curl() {
+  command curl --disable --noproxy '*' --max-time 10 "$@"
 }
 
 build_binary() {
@@ -153,6 +159,27 @@ EOF
   openssl x509 -req -in "${TLS_DIR}/client.csr" -CA "${TLS_DIR}/ca.pem" \
     -CAkey "${TLS_DIR}/ca.key" -CAcreateserial -out "${TLS_DIR}/client.pem" \
     -days 1 -sha256 -extfile "${TMP_DIR}/client.cnf" -extensions req_ext >/dev/null 2>&1
+
+  # Issue a second pair of leaf certificates through an intermediate CA.
+  local pki="$TMP_DIR/chain" leaf
+  mkdir -p "$pki"
+  openssl req -new -newkey rsa:2048 -nodes -subj '/CN=serv test intermediate' \
+    -keyout "$pki/issuer.key" -out "$pki/issuer.csr" >/dev/null 2>&1
+  cat >"$pki/issuer.cnf" <<'EOF'
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+EOF
+  openssl x509 -req -in "$pki/issuer.csr" -CA "$TLS_DIR/ca.pem" -CAkey "$TLS_DIR/ca.key" \
+    -CAcreateserial -days 1 -extfile "$pki/issuer.cnf" -out "$pki/issuer.pem" >/dev/null 2>&1
+  for leaf in server client; do
+    openssl x509 -req -in "$TLS_DIR/$leaf.csr" -CA "$pki/issuer.pem" -CAkey "$pki/issuer.key" \
+      -CAcreateserial -days 1 -extfile "$TMP_DIR/$leaf.cnf" -extensions req_ext \
+      -out "$pki/$leaf.pem" >/dev/null 2>&1
+    cat "$pki/$leaf.pem" "$pki/issuer.pem" >"$pki/$leaf-chain.pem"
+  done
+  openssl req -x509 -newkey rsa:2048 -nodes -subj '/CN=unrelated test client' -days 1 \
+    -keyout "$pki/untrusted.key" -out "$pki/untrusted.pem" >/dev/null 2>&1
+
 }
 
 pick_port() {
@@ -174,7 +201,7 @@ pick_port() {
 start_server() {
   local port="$1"
   shift
-  "${BIN_PATH}" -ip 127.0.0.1 -port "${port}" -dir "${SITE_DIR}" "$@" >"${LOG_FILE}" 2>&1 &
+  (cd "$SITE_DIR" && exec "$BIN_PATH" -port "$port" "$@") >"$LOG_FILE" 2>&1 &
   SERVER_PID="$!"
   printf "%s\n" "$SERVER_PID" >"$PID_STATE"
 }
@@ -215,7 +242,7 @@ wait_for_url() {
   shift
   local deadline=$((SECONDS + 5))
   while ((SECONDS < deadline)); do
-    if curl --fail --silent --show-error --connect-timeout 1 "$@" "${url}" >/dev/null 2>&1; then
+    if curl --fail --silent --show-error --max-time 2 --connect-timeout 1 "$@" "${url}" >/dev/null 2>&1; then
       return 0
     fi
     if ! kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
@@ -231,7 +258,7 @@ expect_status() {
   local url="$2"
   shift 2
   local code
-  code="$(curl --silent --output /dev/null --write-out "%{http_code}" "$@" "${url}" || true)"
+  code="$(curl --silent --show-error --output /dev/null --write-out "%{http_code}" "$@" "${url}")"
   if [[ -z "${code}" || "${code}" == "000" ]]; then
     fail "request failed for ${url}"
   fi
@@ -264,7 +291,7 @@ expect_body() {
   local url="$2"
   shift 2
   local body
-  body="$(curl --fail --silent --show-error "$@" "${url}" || true)"
+  body="$(curl --fail --silent --show-error "$@" "${url}")"
   if [[ -z "${body}" && "${expected}" != "" ]]; then
     fail "request failed for ${url}"
   fi
@@ -279,7 +306,7 @@ expect_header() {
   local url="$3"
   shift 3
   local headers
-  headers="$(curl --silent --show-error --dump-header - --output /dev/null "$@" "${url}" 2>/dev/null || true)"
+  headers="$(curl --silent --show-error --dump-header - --output /dev/null "$@" "${url}")"
   if [[ -z "${headers}" ]]; then
     fail "request failed for ${url}"
   fi
@@ -295,7 +322,7 @@ expect_no_header() {
   local url="$2"
   shift 2
   local headers
-  headers="$(curl --silent --show-error --dump-header - --output /dev/null "$@" "${url}" 2>/dev/null || true)"
+  headers="$(curl --silent --show-error --dump-header - --output /dev/null "$@" "${url}")"
   if [[ -z "${headers}" ]]; then
     fail "request failed for ${url}"
   fi
@@ -306,28 +333,12 @@ expect_no_header() {
   fi
 }
 
-expect_location() {
-  local expected="$1"
-  local url="$2"
-  shift 2
-  local headers
-  headers="$(curl --silent --show-error --dump-header - --output /dev/null "$@" "${url}" 2>/dev/null || true)"
-  if [[ -z "${headers}" ]]; then
-    fail "request failed for ${url}"
-  fi
-  local value
-  value="$(printf "%s" "${headers}" | awk -F': ' 'tolower($1)=="location"{print $2}' | tr -d '\r')"
-  if [[ "${value}" != "${expected}" ]]; then
-    fail "expected Location ${expected} for ${url}, got ${value}"
-  fi
-}
-
 expect_listing_contains() {
   local expected="$1"
   local url="$2"
   shift 2
   local body
-  body="$(curl --fail --silent --show-error "$@" "${url}" || true)"
+  body="$(curl --fail --silent --show-error "$@" "${url}")"
   if [[ -z "${body}" ]]; then
     fail "request failed for ${url}"
   fi
@@ -341,7 +352,7 @@ expect_listing_absent() {
   local url="$2"
   shift 2
   local body
-  body="$(curl --fail --silent --show-error "$@" "${url}" || true)"
+  body="$(curl --fail --silent --show-error "$@" "${url}")"
   if [[ -z "${body}" ]]; then
     fail "request failed for ${url}"
   fi
@@ -350,11 +361,12 @@ expect_listing_absent() {
   fi
 }
 
-expect_curl_fail() {
-  local url="$1"
+expect_tls_failure() {
+  local url="$1" code
   shift
-  if curl --fail --silent --show-error "$@" "${url}" >/dev/null 2>&1; then
-    fail "expected curl to fail for ${url}"
+  # HTTP errors have a status code. Certificate rejection must fail before HTTP.
+  if code="$(curl --silent --output /dev/null --write-out "%{http_code}" "$@" "$url")" || [[ "$code" != 000 ]]; then
+    fail "expected TLS negotiation failure for ${url}, got HTTP ${code}"
   fi
 }
 
@@ -390,10 +402,18 @@ wait_for_log_contains() {
   fail "expected logs to contain: ${expected}. Logs:\n$(cat "${LOG_FILE}")"
 }
 
+run_cases() {
+  local suite="$1"
+  shift
+  SERV_TEST_SITE="$SITE_DIR" SERV_TEST_PORT="$SERVER_PORT" SERV_TEST_LOG="$LOG_FILE" \
+    python3 -B "$ROOT_DIR/scripts/integration/$suite.py" -v "$@"
+}
+
 main() {
   require_cmd go
   require_cmd curl
   require_cmd openssl
+  require_cmd python3
   if [[ -n "$BIN_INPUT" && ( ! -f "$BIN_INPUT" || ! -x "$BIN_INPUT" ) ]]; then
     fail "BIN_PATH must name an existing executable"
   fi
@@ -411,32 +431,17 @@ main() {
     build_binary
   fi
 
-  log "testing startup preserves missing credential source"
-  local missing_credentials="$TMP_DIR/missing-credentials.json"
-  if "$BIN_PATH" -dir "$SITE_DIR" -port -1 -username "file:$missing_credentials" \
-      -password "file:$missing_credentials" -log "$missing_credentials" >"$LOG_FILE" 2>&1; then
-    fail "startup accepted a missing credential source as its access log"
-  fi
-  expect_file_absent "$missing_credentials"
-
-  local diagnostic_input="$TMP_DIR/diagnostic-input.json"
-  local fixture='{"username":"reader","password":"fixture"}'
-  printf '%s\n' "$fixture" >"$diagnostic_input"
-  if "$BIN_PATH" -dir "$SITE_DIR" -username "file:$diagnostic_input" -password "file:$diagnostic_input" \
-      >>"$diagnostic_input" 2>&1; then
-    fail "startup accepted a protected input as its access log"
-  fi
-  expect_file_content "$fixture" "$diagnostic_input"
-  if "$BIN_PATH" -invalid-flag -username="file:$diagnostic_input" 2>>"$diagnostic_input"; then
-    fail "startup accepted an unknown option"
-  fi
-  expect_file_content "$fixture" "$diagnostic_input"
+  log "testing CLI help, invalid configurations and protected startup inputs"
+  python3 "$ROOT_DIR/scripts/integration/startup.py" "$BIN_PATH"
 
   log "testing HTTP"
   local port
-  start_server_retry -filter "*.log" -redirect "/r:https://example.com" -header "X-Test: ok"
+  start_server_retry -filter "*.log" -filter archives -redirect "/r:https://example.com" \
+    -redirect "/home:/hello.txt" -header "X-Test: ok" -header "X-Second: two" \
+    -header 'ETag: configured' -header 'Content-Length: 999'
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
+  run_cases reads Public DefaultLogs
   expect_body "hello" "http://127.0.0.1:${port}/hello.txt"
   expect_header "X-Test" "ok" "http://127.0.0.1:${port}/hello.txt"
   expect_no_header "X-Test" "http://127.0.0.1:${port}/missing.txt"
@@ -469,7 +474,7 @@ main() {
   expect_file_absent "${disabled_upload_target}"
   wait_for_log_contains "\"POST /uploads/${disabled_upload_name} HTTP/1.1\" 405"
   expect_status "302" "http://127.0.0.1:${port}/r"
-  expect_location "https://example.com" "http://127.0.0.1:${port}/r"
+  expect_header "Location" "https://example.com" "http://127.0.0.1:${port}/r"
   if [[ "${SYMLINK_READY}" == "1" ]]; then
     expect_status "403" "http://127.0.0.1:${port}/escape.txt"
   fi
@@ -491,6 +496,7 @@ main() {
   fi
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
+  run_cases reads Downloads
   expect_body keep "http://127.0.0.1:${port}/out/report"
   expect_status 404 "http://127.0.0.1:${port}/out%20/report"
   expect_status 404 "http://127.0.0.1:${port}/otd/once.txt/"
@@ -515,6 +521,7 @@ main() {
   start_server_retry -otu drop -uploadoverwrite
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
+  run_cases uploads Drop
   expect_listing_absent "existing.txt" "http://127.0.0.1:${port}/drop/"
   local otu_source otu_target otu_name otu_hash otu_stored_name otu_response otu_code
   otu_source="${TMP_DIR}/one-time-upload-source.txt"
@@ -553,6 +560,21 @@ main() {
   expect_file_content "replacement content" "${SITE_DIR}/drop/${otu_stored_name}"
   stop_server
 
+  log "testing one-time transfers across two server processes"
+  mkdir "$SITE_DIR/second-drop" "$SITE_DIR/second-out"
+  start_server_retry -otd otd -otd second-out -otu drop -otu second-drop
+  (
+    # The peer has its own process state and log. The public PID_FILE still names the first server.
+    peer_of="$SERVER_PORT"
+    SERVER_PID=""
+    PID_STATE="$TMP_DIR/peer.pid"
+    LOG_FILE="$TMP_DIR/peer.log"
+    trap stop_server EXIT
+    start_server_retry -otd otd -otd second-out -otu drop -otu second-drop
+    SERV_TEST_PEER_PORT="$peer_of" run_cases transfers
+  )
+  stop_server
+
   log "testing HTTP allowdotfiles + insecure"
   start_server_retry -allowdotfiles -insecure
   port="${SERVER_PORT}"
@@ -564,19 +586,29 @@ main() {
   if [[ "${HARDLINK_READY}" == "1" ]]; then
     expect_body "hardlink" "http://127.0.0.1:${port}/hardlink.txt"
   fi
+  expect_status 404 "http://127.0.0.1:${port}/protected/.htaccess" -u ht:pass
+  if [[ "$SYMLINK_READY" == 1 ]]; then
+    printf 'user=outside\npass=test\n' >"$TMP_DIR/outside/.htaccess"
+    expect_status 401 "http://127.0.0.1:${port}/escape.txt"
+    expect_body outside "http://127.0.0.1:${port}/escape.txt" -u outside:test
+  fi
   stop_server
 
   log "testing basic auth"
-  start_server_retry -username "user" -password "pass"
+  start_server_retry -username "user" -password "pass" -upload
   port="${SERVER_PORT}"
   wait_for_status "401" "http://127.0.0.1:${port}/hello.txt"
+  run_cases reads Auth
   expect_body "hello" "http://127.0.0.1:${port}/hello.txt" -u "user:pass"
+  expect_status 201 "http://127.0.0.1:${port}/protected/nested/new" -u ht:pass --data-binary authorized
+  expect_file_content authorized "$SITE_DIR/protected/nested/new"
   stop_server
 
   log "testing upload + cleanup"
-  start_server_retry -upload -uploadmaxmb 1
+  start_server_retry -ip 127.0.0.1 -dir "$SITE_DIR" -upload -uploadmaxmb 1 -filter "*.log"
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
+  run_cases uploads Uploads
   local upload_source upload_target upload_name upload_response upload_code upload_payload
   upload_source="${TMP_DIR}/upload-source.txt"
   upload_name="uploaded-integration.txt"
@@ -616,6 +648,22 @@ main() {
   expect_file_absent "${SITE_DIR}/uploads/.htaccess"
   stop_server
 
+  log "testing replacement, verification budgets and unlimited upload size"
+  start_server_retry -upload -uploadoverwrite -uploadmaxmb 1 -redirect "/uploads/browser-redirect:/uploads/redirected"
+  run_cases uploads Overwrites Browser
+  stop_server
+  start_server_retry -upload -uploadoverwrite -uploadmaxmb 0
+  run_cases uploads Unlimited
+  stop_server
+
+  log "testing a renamed serving root"
+  local rename_site="$TMP_DIR/rename-site"
+  mkdir -p "$rename_site"
+  printf original >"$rename_site/hello.txt"
+  start_server_retry -dir "$rename_site" -upload
+  SITE_DIR="$rename_site" run_cases reads RootRename
+  stop_server
+
   log "testing basic auth via env"
   export SERV_AUTH_USER="envuser"
   export SERV_AUTH_PASS="envpass"
@@ -635,17 +683,14 @@ EOF
   port="${SERVER_PORT}"
   wait_for_status "401" "http://127.0.0.1:${port}/hello.txt"
   expect_body "hello" "http://127.0.0.1:${port}/hello.txt" -u "fileuser:filepass"
-  local conditional_url="http://127.0.0.1:${port}/uploads/conditional" tag
-  expect_status 201 "$conditional_url" -u "fileuser:filepass" -H 'If-None-Match: *' --data-binary before
-  tag="$(curl --fail --silent --head -u "fileuser:filepass" "$conditional_url" | awk 'tolower($1)=="etag:" {sub(/\r$/, "", $2); print $2}')"
-  [[ -n "$tag" ]] || fail "missing entity tag for conditional download"
-  expect_status 201 "$conditional_url" -u "fileuser:filepass" -H "If-Match: $tag" --data-binary after
-  expect_status 412 "$conditional_url" -u "fileuser:filepass" -H "If-Match: $tag" --data-binary stale
-  expect_status 400 "$conditional_url" -u "fileuser:filepass" -H 'Content-Range: bytes 0-0/5' --data-binary x
-  expect_status 415 "$conditional_url" -u "fileuser:filepass" -H 'Content-Encoding: gzip' --data-binary x
-  expect_body after "$conditional_url" -u "fileuser:filepass" -H "If-Range: $tag" -H 'Range: bytes=2-'
-  expect_file_content after "$SITE_DIR/uploads/conditional"
-  for protected in auth.json access.log; do
+  local protected
+  local protected_files=(auth.json access.log)
+  if [[ "$SYMLINK_READY" == 1 ]]; then
+    ln -s auth.json "$SITE_DIR/credentials-link"
+    ln -s access.log "$SITE_DIR/log-link"
+    protected_files+=(credentials-link log-link)
+  fi
+  for protected in "${protected_files[@]}"; do
     expect_status "404" "http://127.0.0.1:${port}/${protected}" -u "fileuser:filepass"
     expect_status "404" "http://127.0.0.1:${port}/${protected}" -u "fileuser:filepass" --data-binary "replacement"
     expect_listing_absent "${protected}" "http://127.0.0.1:${port}/" -u "fileuser:filepass"
@@ -655,19 +700,32 @@ EOF
   stop_server
 
   log "testing allowed IPs"
-  start_server_retry -allowedips "10.0.0.1"
+  start_server_retry -allowedips "10.0.0.1" -upload -trustproxyheaders
   port="${SERVER_PORT}"
   wait_for_status "403" "http://127.0.0.1:${port}/hello.txt"
+  expect_status 403 "http://127.0.0.1:${port}/uploads/denied" -H 'X-Forwarded-For: 10.0.0.1' --data-binary denied
+  expect_file_absent "$SITE_DIR/uploads/denied"
   stop_server
-  start_server_retry -allowedips "127.0.0.1"
+  start_server_retry -allowedips "192.0.2.1,127.0.0.0/8" -trustproxyheaders -log -
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
   expect_body "hello" "http://127.0.0.1:${port}/hello.txt"
+  expect_header "Cache-Control" "no-store" "http://127.0.0.1:${port}/hello.txt"
+  run_cases reads TrustedLogs
   stop_server
+
+  if python3 -c 'import socket; s = socket.socket(socket.AF_INET6); s.bind(("::1", 0))' 2>/dev/null; then
+    log "testing IPv6 loopback and CIDR allowlist"
+    start_server_retry -ip '[::1]' -allowedips '::1/128'
+    expect_body hello "http://[::1]:$SERVER_PORT/hello.txt"
+    stop_server
+  else
+    log "skipping IPv6 listener (no IPv6 loopback)"
+  fi
 
   log "testing TLS"
   generate_certs
-  start_server_retry -cert "${TLS_DIR}/server.pem" -key "${TLS_DIR}/server.key"
+  start_server_retry -cert "${TLS_DIR}/server.pem" -key "${TLS_DIR}/server.key" -insecure -allowdotfiles -upload -uploadoverwrite
   port="${SERVER_PORT}"
   wait_for_url "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem"
   expect_body "hello" "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem"
@@ -681,13 +739,19 @@ EOF
   expect_status "200" "https://127.0.0.1:${port}/tls/ca.pem" --cacert "${TLS_DIR}/ca.pem"
   expect_status "200" "https://127.0.0.1:${port}/tls/client.pem" --cacert "${TLS_DIR}/ca.pem"
   expect_status "200" "https://127.0.0.1:${port}/tls/client.key" --cacert "${TLS_DIR}/ca.pem"
+  if [[ "$SYMLINK_READY" == 1 ]]; then
+    ln -s tls/server.key "$SITE_DIR/key-link"
+    expect_status 404 "https://127.0.0.1:$port/key-link" --cacert "$TLS_DIR/ca.pem"
+    expect_listing_absent key-link "https://127.0.0.1:$port/" --cacert "$TLS_DIR/ca.pem"
+  fi
+  expect_status 404 "https://127.0.0.1:$port/tls/server.key" --cacert "$TLS_DIR/ca.pem" --data-binary replacement
   stop_server
 
   log "testing mTLS"
   start_server_retry -cert "${TLS_DIR}/server.pem" -key "${TLS_DIR}/server.key" -cacert "${TLS_DIR}/ca.pem" -mtls
   port="${SERVER_PORT}"
   wait_for_url "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
-  expect_curl_fail "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem"
+  expect_tls_failure "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem"
   expect_body "hello" "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
   expect_listing_absent "server.pem" "https://127.0.0.1:${port}/tls/" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
   expect_listing_absent "server.key" "https://127.0.0.1:${port}/tls/" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
@@ -699,6 +763,30 @@ EOF
   expect_status "404" "https://127.0.0.1:${port}/tls/ca.pem" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
   expect_status "200" "https://127.0.0.1:${port}/tls/client.pem" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
   expect_status "200" "https://127.0.0.1:${port}/tls/client.key" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
+  stop_server
+
+  log "testing TLS certificate chains and mTLS with basic auth"
+  local pki="$TMP_DIR/chain" url
+  start_server_retry -cert "$pki/server-chain.pem" -key "$TLS_DIR/server.key" -cacert "$TLS_DIR/ca.pem"
+  url="https://127.0.0.1:$SERVER_PORT/hello.txt"
+  expect_body hello "$url" --tlsv1.2 --tls-max 1.2 --cacert "$TLS_DIR/ca.pem"
+  # Check the server's TLS alert, so a client-side protocol restriction cannot pass the test.
+  local tls_alert="$TMP_DIR/tls11.log"
+  if openssl s_client -connect "127.0.0.1:$SERVER_PORT" -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' \
+      </dev/null >"$tls_alert" 2>&1; then
+    fail "server accepted TLS 1.1"
+  fi
+  grep -Eiq 'alert protocol version|alert number 70' "$tls_alert" || fail "expected a TLS protocol-version alert"
+  expect_tls_failure "$url" --cacert "$pki/untrusted.pem"
+  stop_server
+
+  start_server_retry -cert "$pki/server-chain.pem" -key "$TLS_DIR/server.key" -cacert "$TLS_DIR/ca.pem" \
+    -mtls -username reader -password fixture
+  url="https://127.0.0.1:$SERVER_PORT/hello.txt"
+  local client_options=(--cacert "$TLS_DIR/ca.pem" --cert "$pki/client-chain.pem" --key "$TLS_DIR/client.key")
+  expect_status 401 "$url" "${client_options[@]}"
+  expect_body hello "$url" "${client_options[@]}" -u reader:fixture
+  expect_tls_failure "$url" --cacert "$TLS_DIR/ca.pem" --cert "$pki/untrusted.pem" --key "$pki/untrusted.key"
   stop_server
 
   log "integration checks passed"

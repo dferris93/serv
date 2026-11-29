@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,15 +50,24 @@ func (m *multiValueFlag) Set(value string) error {
 	return nil
 }
 
-func makeMap(values multiValueFlag) map[string]string {
-	m := make(map[string]string)
-	for _, header := range values {
-		parts := strings.SplitN(header, ":", 2)
-		if len(parts) == 2 {
-			m[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+func parseRedirects(values multiValueFlag) (map[string]string, error) {
+	redirects := make(map[string]string, len(values))
+	for _, value := range values {
+		if strings.IndexFunc(value, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return nil, fmt.Errorf("invalid control character in -redirect")
 		}
+		from, to, found := strings.Cut(value, ":")
+		from, to = strings.TrimSpace(from), strings.TrimSpace(to)
+		if !found || !strings.HasPrefix(from, "/") || to == "" {
+			return nil, fmt.Errorf("invalid -redirect: expected /path:destination")
+		}
+		target, err := url.Parse(to)
+		if err != nil || ((target.Scheme == "http" || target.Scheme == "https") && target.Hostname() == "") {
+			return nil, fmt.Errorf("invalid -redirect destination")
+		}
+		redirects[from] = to
 	}
-	return m
+	return redirects, nil
 }
 
 func parseHeaders(values multiValueFlag) (map[string]string, error) {
@@ -123,8 +133,8 @@ func Parse() (Config, error) {
 	allowInsecure := flag.Bool("insecure", false, "Allow insecure symlinks and files (optional)")
 	allowDotFiles := flag.Bool("allowdotfiles", false, "Allow files starting with a dot (optional)")
 	allowedIPs := flag.String("allowedips", "", "Comma separated list of allowed IPs (optional)")
-	uploadEnabled := flag.Bool("upload", false, "Enable browser uploads (optional)")
-	uploadMaxMB := flag.Int("uploadmaxmb", 100, "Maximum upload request size in MB (optional, 0 for unlimited)")
+	uploadEnabled := flag.Bool("upload", false, "Enable raw file POSTs and browser uploads (optional)")
+	uploadMaxMB := flag.Int("uploadmaxmb", 100, "Maximum size per uploaded file in MiB (optional, 0 for unlimited)")
 	uploadOverwrite := flag.Bool("uploadoverwrite", false, "Allow uploaded files to overwrite existing files (optional)")
 	trustProxyHeaders := flag.Bool("trustproxyheaders", false, "Trust X-Forwarded-For and X-Real-IP headers in request logs (optional)")
 
@@ -132,7 +142,7 @@ func Parse() (Config, error) {
 	flag.Var(&headersFlag, "header", "HTTP headers to include in the response. Can specify multiple.")
 
 	var redirectsFlag multiValueFlag
-	flag.Var(&redirectsFlag, "redirect", "Redirects to add. Can specify multiple.")
+	flag.Var(&redirectsFlag, "redirect", "Redirect an exact /path to a destination (/path:destination). Can specify multiple.")
 
 	var filtersFlag multiValueFlag
 	flag.Var(&filtersFlag, "filter", "Glob patterns to hide from directory listings and block direct access. Can specify multiple.")
@@ -170,6 +180,10 @@ func Parse() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	redirects, err := parseRedirects(redirectsFlag)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := Config{
 		Port:                *port,
 		ListenIP:            *listenIP,
@@ -185,7 +199,7 @@ func Parse() (Config, error) {
 		AllowDotFiles:       *allowDotFiles,
 		AllowedIPs:          splitCommaList(*allowedIPs),
 		Headers:             headers,
-		Redirects:           makeMap(redirectsFlag),
+		Redirects:           redirects,
 		FilterGlobs:         filtersFlag,
 		UploadEnabled:       *uploadEnabled,
 		UploadMaxMB:         *uploadMaxMB,

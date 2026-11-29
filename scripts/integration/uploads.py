@@ -20,32 +20,54 @@ UPLOADS = "/uploads/"
 
 
 class Uploads(ServerCase):
-    def test_browser_batch_and_filename_in_url(self):
+    def test_raw_filename_and_empty_file(self):
         page = self.request("GET", UPLOADS, 200)[1]
         self.assertIn(b'id="upload-form"', page)
-        name = " report 100% #1 "
-        parts = [("file", name, b"hello=0Aworld", "Content-Transfer-Encoding: quoted-printable"),
-                 ("files", "empty.bin", b"")]
-        result = self.multipart(UPLOADS, 201, parts, {"Origin": f"http://127.0.0.1:{self.port}"})
-        self.check_results(result, (name, "uploaded"), ("empty.bin", "uploaded"))
-        self.assertEqual(self.request("GET", UPLOADS + quote(name), 200)[1], b"hello\nworld")
-        self.assertEqual((self.site / "uploads/empty.bin").read_bytes(), b"")
-        self.check_results(self.multipart(UPLOADS + "renamed", 201, [("file", "source", b"raw")]),
-                           ("renamed", "uploaded"))
-        self.assertEqual((self.site / "uploads/renamed").read_bytes(), b"raw")
-        self.assertFalse((self.site / "uploads/source").exists())
+        origin = {"Origin": f"http://127.0.0.1:{self.port}"}
+        for name, content in ((" report 100% #1 ", b"hello\nworld"), ("empty.bin", b"")):
+            url = UPLOADS + quote(name)
+            self.check_results(self.request("POST", url, 201, content, origin), (name, "uploaded"))
+            self.assertEqual(self.request("GET", url, 200)[1], content)
+            self.assertEqual((self.site / "uploads" / name).stat().st_nlink, 1)
 
-    def test_partial_batch_and_duplicate_names(self):
+    def test_multipart_rejected_on_directory_and_filename(self):
         original = self.site / "uploads/original"
         original.write_bytes(b"keep")
-        parts = [("files", original.name, b"replacement"), ("files", "new", b"new")]
-        self.check_results(self.multipart(UPLOADS, 207, parts), ("original", "error"), ("new", "uploaded"))
+        form = (b'--boundary\r\nContent-Disposition: form-data; name="file"; filename="first"\r\n'
+                b'\r\nfirst part\r\n--boundary--\r\n')
+        headers = {"Content-Type": "multipart/form-data; boundary=boundary"}
+        for url in (UPLOADS, UPLOADS + "original", UPLOADS + "new"):
+            self.request("POST", url, 415, form, headers)
         self.assertEqual(original.read_bytes(), b"keep")
-        self.assertEqual((self.site / "uploads/new").read_bytes(), b"new")
-        parts = [("files", "first", b"first"), ("file", "repeat", b"one"), ("file", "repeat", b"two")]
-        self.multipart(UPLOADS, 400, parts)
-        for name in ("first", "repeat"):
-            self.assertFalse((self.site / "uploads" / name).exists())
+        self.assertFalse((self.site / "uploads/new").exists())
+        self.assertFalse((self.site / "uploads/first").exists())
+        self.request("POST", UPLOADS, 400, b"missing filename")
+
+    def test_progress_counts_received_bytes_before_publication(self):
+        url = UPLOADS + "progress.bin"
+        token = {"Serv-Upload-ID": "0123456789abcdef" * 2}
+        chunk = b"x" * 65536
+
+        def chunks():
+            yield chunk
+            deadline = time.monotonic() + 5
+            while True:
+                status, fields, _ = self.exchange("HEAD", url, headers=token)
+                if status == 204 and int(fields["Serv-Upload-Received"]) == len(chunk):
+                    break
+                self.assertLess(time.monotonic(), deadline, "no intermediate progress")
+                time.sleep(0.02)
+            self.assertEqual(fields["Cache-Control"], "no-store")
+            self.request("HEAD", url, 404, headers={"Serv-Upload-ID": "0" * 32})
+            self.request("HEAD", url + "-other", 404, headers=token)
+            self.request("POST", url, 409, b"collision", token)
+            self.assertFalse((self.site / "uploads/progress.bin").exists())
+            yield chunk
+
+        self.request("POST", url, 201, chunks(), token)
+        self.assertEqual((self.site / "uploads/progress.bin").read_bytes(), chunk * 2)
+        self.request("HEAD", url, 404, headers=token)
+        self.request("HEAD", url, 200)
 
     def test_rejected_requests_leave_no_file(self):
         url = UPLOADS + "rejected"
@@ -54,21 +76,11 @@ class Uploads(ServerCase):
             ({"Content-Encoding": "gzip"}, 415),
             ({"Content-Transfer-Encoding": "base64"}, 415),
             ({"Content-Range": "bytes 0-2/4"}, 400),
-            ({"Content-Type": "multipart/form-data"}, 400),
+            ({"Content-Type": "multipart/form-data"}, 415),
         ]:
             with self.subTest(headers=headers):
                 self.request("POST", url, code, b"abc", headers)
                 self.assertFalse((self.site / "uploads/rejected").exists())
-        for header, status in (("Content-Range: bytes 0-1/3", 400),
-                               ("Content-Transfer-Encoding: base64", 415),
-                               ("Content-Type: invalid type", 400)):
-            parts = [("files", "first-part", b"first"), ("files", "rejected", b"abc", header)]
-            self.multipart(UPLOADS, status, parts)
-            self.assertFalse((self.site / "uploads/first-part").exists())
-            self.assertFalse((self.site / "uploads/rejected").exists())
-        self.multipart(url, 400, [("file", "one", b"a"), ("files", "two", b"b")])
-        self.multipart(UPLOADS, 400, [("description", "note", b"x")])
-        self.multipart(UPLOADS, 400, [("files", "rejected", b"x")], {"If-None-Match": "*"})
         self.request("POST", "/no-such-parent/file", 404, b"x")
         for name in ("blocked.log", ".hidden-upload"):
             self.request("POST", UPLOADS + name, 404, b"x")
@@ -103,10 +115,6 @@ class Uploads(ServerCase):
         for body in (half * 2 + b"!", iter([half, half, b"!"])):  # known length and chunked
             self.request("POST", UPLOADS + "over-limit", 413, body)
             self.assertFalse((self.site / "uploads/over-limit").exists())
-        # The two files alone fit. The multipart headers put the request over the limit.
-        self.multipart(UPLOADS, 413, [("files", "half-a", half), ("files", "half-b", half)])
-        for name in ("half-a", "half-b"):
-            self.assertFalse((self.site / "uploads" / name).exists())
 
 
 class Overwrites(ServerCase):
@@ -136,6 +144,8 @@ class Overwrites(ServerCase):
         self.assertEqual((final.st_uid, final.st_gid, stat.S_IMODE(final.st_mode)),
                          (initial.st_uid, initial.st_gid, 0o640))
         self.assertEqual(path.read_bytes(), b"final")
+        self.assertEqual(final.st_nlink, 1)
+        self.assertEqual(list(path.parent.glob(".serv-upload-*")), [])
 
     @unittest.skipUnless(sys.platform == "linux" and shutil.which("setfacl"), "requires Linux setfacl")
     def test_replace_preserves_posix_acl(self):
@@ -146,21 +156,6 @@ class Overwrites(ServerCase):
         self.request("POST", UPLOADS + path.name, 201, b"updated")
         self.assertEqual(path.read_bytes(), b"updated")
         self.assertEqual(os.getxattr(path, "system.posix_acl_access"), acl)
-
-    @unittest.skipUnless(sys.platform == "linux", "replacement requires Linux read leases")
-    def test_multipart_existing_file_budget(self):
-        original = b"a" * (MIB // 2 + 1)
-        paths = [self.site / "uploads" / name for name in ("version-a", "version-b")]
-        for path in paths:
-            path.write_bytes(original)
-        parts = [("files", path.name, b"updated") for path in paths]
-        self.multipart(UPLOADS, 413, parts)
-        for path in paths:
-            self.assertEqual(path.read_bytes(), original)
-            path.write_bytes(b"old")
-        self.multipart(UPLOADS, 201, parts)
-        for path in paths:
-            self.assertEqual(path.read_bytes(), b"updated")
 
 
 class Browser(ServerCase):
@@ -194,7 +189,8 @@ class Browser(ServerCase):
                     chrome.wait()
         self.assertEqual(json.loads(report.read_text()), {
             "selected": "2 file(s) selected.", "submitted": "Uploaded 2, failed 0.",
-            "dropped": "Uploaded 1, failed 0.", "redirect": "Uploaded 0, failed 1.",
+            "dropped": "Uploaded 1, failed 0.", "progressStarted": True, "progressFinished": True,
+            "redirect": "Uploaded 0, failed 0, unconfirmed 1.",
         })
         for name in ("browser #1.txt", "browser 100%.txt"):
             self.assertEqual((self.site / "uploads" / name).read_text(), name)
@@ -228,7 +224,7 @@ class Unlimited(ServerCase):
 
 
 class Drop(ServerCase):
-    def test_write_only_batch_and_scope(self):
+    def test_write_only_uploads_and_scope(self):
         directory = self.site / "drop"
         (directory / "nested").mkdir()
         (directory / "index.html").write_text("drop fixture index")
@@ -239,30 +235,25 @@ class Drop(ServerCase):
         self.request("POST", "/uploads/outside-drop", 405, b"plain")
         self.assertFalse((self.site / "uploads/outside-drop").exists())
         self.request("POST", "/drop/conditional", 400, b"x", {"If-None-Match": "*"})
-        parts = [("file", "note", b"first note"), ("file", "note", b"second note")]
-        names = ["note_" + digest(part[2]) for part in parts]
-        result = self.multipart("/drop/nested/", 201, parts)
-        self.check_results(result, *((name, "uploaded") for name in names))
-        for name, part in zip(names, parts):
-            self.assertEqual((directory / "nested" / name).read_bytes(), part[2])
+        for content in (b"first note", b"second note"):
+            name = "note_" + digest(content)
+            result = self.request("POST", "/drop/nested/note", 201, content)
+            self.check_results(result, (name, "uploaded"))
+            self.assertEqual((directory / "nested" / name).read_bytes(), content)
             self.request("HEAD", "/drop/nested/" + name, 404)
         self.request("POST", "/drop/again", 400, b"first note")
         self.assertFalse((directory / ("again_" + digest(b"first note"))).exists())
 
-    def test_duplicate_budget_and_retry_only_unpublished_file(self):
+    def test_duplicate_budget_and_retry(self):
         scope = self.site / "drop"
         large = b"x" * (3 * MIB)
         (scope / "candidate-a").write_bytes(large + b"a")
         (scope / "candidate-b").write_bytes(large + b"b")
         data = large + b"c"
-        small = b"already published"
-        parts = [("files", "small", small), ("files", "large", data)]
-        small_name = "small_" + digest(small)
         large_name = "large_" + digest(data)
-        response = self.multipart("/drop/", 207, parts)
-        self.check_results(response, (small_name, "uploaded"), ("large", "error"))
+        response = self.request("POST", "/drop/large", 503, data)
+        self.check_results(response, ("large", "error"))
         self.assertEqual(response[0]["Retry-After"], "1")
-        self.assertEqual((scope / small_name).read_bytes(), small)
         self.assertFalse((scope / large_name).exists())
         self.check_results(self.request("POST", "/drop/large", 201, data), (large_name, "uploaded"))
         self.assertEqual((scope / large_name).read_bytes(), data)

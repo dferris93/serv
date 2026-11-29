@@ -102,11 +102,16 @@ func (d *privateDir) entryPath(name string) string {
 	return filepath.Join(d.parentPath, d.name, name)
 }
 
-func (d *privateDir) close() {
+func (d *privateDir) removeEmpty() error {
 	if d.stillNamed() {
 		// AT_REMOVEDIR cannot unlink a regular file installed at this name.
-		_ = unix.Unlinkat(int(d.public.Fd()), d.name, unix.AT_REMOVEDIR)
+		return unix.Unlinkat(int(d.public.Fd()), d.name, unix.AT_REMOVEDIR)
 	}
+	return nil
+}
+
+func (d *privateDir) close() {
+	_ = d.removeEmpty()
 	d.fd.Close()
 	d.public.Close()
 	d.Root.Close()
@@ -119,17 +124,71 @@ func (d *privateDir) publish(name string) error {
 	return unix.Linkat(int(d.fd.Fd()), name, int(d.public.Fd()), name, 0)
 }
 
+// Directory sync can block while another publisher changes the public name.
+// Keep the recovery entry if the installed version is no longer visible.
+func (d *privateDir) retirePublishedEntry(name string, published, private os.FileInfo) error {
+	current, err := d.parent.Lstat(name)
+	if err != nil || !sameVersion(published, current) || !sameChangeTime(published, current) {
+		return fmt.Errorf("public entry %q changed; check recovery entry %q", name, d.entryPath(name))
+	}
+	return d.retireEntry(name, private)
+}
+
+// Retire the private entry durably. Syncing only the public parent can leave
+// a second hardlink in the private directory after a crash.
+func (d *privateDir) retireEntry(name string, expected os.FileInfo) error {
+	entry, err := d.Root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !sameVersion(expected, entry) {
+		return fmt.Errorf("private entry changed at %q", d.entryPath(name))
+	}
+	if err := unix.Unlinkat(int(d.fd.Fd()), name, 0); err != nil {
+		return err
+	}
+	return d.finishRetirement()
+}
+
+// An uncertain publication may have left the only recoverable upload here.
+// Best-effort cleanup is for writes that failed before publication.
+func (d *privateDir) discardUnpublished(name string, expected os.FileInfo, publishErr error) {
+	if publishErr == nil || errors.Is(publishErr, errUploadPublished) {
+		return
+	}
+	if entry, err := d.Root.Lstat(name); err == nil && os.SameFile(expected, entry) {
+		_ = unix.Unlinkat(int(d.fd.Fd()), name, 0)
+	}
+}
+
+func (d *privateDir) finishRetirement() error {
+	if err := d.fd.Sync(); err != nil {
+		return err
+	}
+	if err := d.removeEmpty(); err != nil {
+		return err
+	}
+	return d.public.Sync()
+}
+
 // Preserve the basename so that an interrupted handoff can be recovered.
 func holdEntry(dir *os.Root, parentPath, name string) (*privateDir, error) {
 	held, err := newPrivateDir(dir, parentPath, "hold")
 	if err != nil {
 		return nil, err
 	}
-	if err := unix.Renameat(int(held.public.Fd()), name, int(held.fd.Fd()), name); err != nil {
+	if err := held.hold(name); err != nil {
 		held.close()
 		return nil, err
 	}
 	return held, nil
+}
+
+func (d *privateDir) hold(name string) error {
+	if !d.stillNamed() {
+		return fmt.Errorf("holding directory changed")
+	}
+	return renameNoReplace(d.public, name, d.fd, name)
 }
 
 // A concurrent publisher owns any newly occupied public name. Leave the
@@ -142,17 +201,25 @@ func restoreEntry(held *privateDir, name string) error {
 	if info.IsDir() {
 		// A directory raced with the original file. It cannot be restored by
 		// hardlink, and a plain rename could overwrite a new empty directory.
-		if err := restoreDirectory(held, name); err != nil {
+		if err := renameNoReplace(held.fd, name, held.public, name); err != nil {
 			return fmt.Errorf("recover %q from %q: %w", name, held.entryPath(name), err)
 		}
-		return errors.Join(held.public.Sync(), held.fd.Sync())
+		if err := held.public.Sync(); err != nil {
+			return fmt.Errorf("syncing restored directory %q: %w", name, err)
+		}
+		return held.finishRetirement()
 	}
 	if err := held.publish(name); err != nil {
 		return fmt.Errorf("recover %q from %q: %w", name, held.entryPath(name), err)
 	}
+	// Linking changes ctime. Capture the installed version before the sync.
+	published, err := held.parent.Lstat(name)
+	if err != nil || !sameVersion(info, published) {
+		return fmt.Errorf("restored %q changed; check recovery entry %q", name, held.entryPath(name))
+	}
 	// The public link must be durable before retiring its recovery copy.
 	if err := held.public.Sync(); err != nil {
-		return err
+		return fmt.Errorf("syncing restored %q (recovery copy %q): %w", name, held.entryPath(name), err)
 	}
-	return held.Root.Remove(name)
+	return held.retirePublishedEntry(name, published, info)
 }

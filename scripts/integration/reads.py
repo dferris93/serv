@@ -104,6 +104,28 @@ class Public(ServerCase):
 
 
 class Downloads(ServerCase):
+    def test_full_download_requires_writable_parent(self):
+        folder = self.site / "otd/read-only"
+        folder.mkdir()
+        path = folder / "report"
+        content = b"report to consume once"
+        path.write_bytes(content)
+        folder.chmod(0o555)
+        self.addCleanup(folder.chmod, 0o700)
+        if os.access(folder, os.W_OK):
+            self.skipTest("test user can write to a read-only directory")
+        url = "/otd/read-only/report"
+        headers, _ = self.request("HEAD", url, 200)
+        self.request("GET", url, 304, headers={"If-None-Match": headers["ETag"]})
+        _, partial = self.request("GET", url, 206, headers={"Range": "bytes=0-5"})
+        self.assertEqual(partial, content[:6])
+        headers, body = self.request("GET", url, 503)
+        self.assertNotIn(content, body)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn("ETag", headers)
+        self.assertEqual(list(folder.iterdir()), [path])
+        self.assertEqual(path.read_bytes(), content)
+
     def test_probes_then_consume_index(self):
         folder = self.site / "otd/book"
         folder.mkdir()
@@ -119,6 +141,8 @@ class Downloads(ServerCase):
             ("GET", {"If-None-Match": tag}, 304, b""),
             ("GET", {"Range": "bytes=1-3", "If-Range": tag}, 206, data[1:4]),
             ("GET", {"Range": "bytes=200-"}, 416, None),
+            ("GET", {"Range": "bytes=, "}, 416, None),
+            ("GET", {"Range": "bytes=0-1", "If-Range": "invalid"}, 416, None),
         ]:
             headers, received = self.request(method, url, code, headers=cond)
             self.assertEqual(headers["Cache-Control"], "no-store")

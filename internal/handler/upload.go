@@ -9,12 +9,10 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"mime/quotedprintable"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -63,43 +61,39 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 		return
 	}
 	if !identityContentEncoding(r.Header.Values("Content-Encoding")) || !plainTransferEncoding(r.Header.Values("Content-Transfer-Encoding")) {
-		http.Error(rw, errUploadEncoding.Error(), http.StatusUnsupportedMediaType)
+		http.Error(rw, "unsupported upload encoding", http.StatusUnsupportedMediaType)
 		return
-	}
-	target.conditions, err = parseUploadConditions(r.Header)
-	if err != nil || (target.conditions != nil && (target.FileName == "" || target.OneTimeUpload)) {
-		http.Error(rw, "invalid precondition for this upload", http.StatusBadRequest)
-		return
-	}
-	target.snapshotBytes = h.UploadMaxBytes
-	if target.snapshotBytes <= 0 {
-		target.snapshotBytes = 100 << 20
 	}
 	mediaType, err := uploadMediaType(r.Header.Values("Content-Type"))
 	if err != nil {
 		http.Error(rw, err.Error(), http.StatusBadRequest)
 		return
 	}
-	rawFile := target.FileName != "" && mediaType != "multipart/form-data"
+	if strings.HasPrefix(mediaType, "multipart/") {
+		http.Error(rw, "multipart uploads are not supported; POST raw file bytes to a filename URL", http.StatusUnsupportedMediaType)
+		return
+	}
+	if target.FileName == "" {
+		http.Error(rw, "upload URL must include a filename", http.StatusBadRequest)
+		return
+	}
+	target.conditions, err = parseUploadConditions(r.Header)
+	if err != nil || (target.conditions != nil && target.OneTimeUpload) {
+		http.Error(rw, "invalid precondition for this upload", http.StatusBadRequest)
+		return
+	}
 	if h.UploadMaxBytes > 0 {
 		if r.ContentLength > h.UploadMaxBytes {
-			if rawFile {
-				h.writeSingleUploadResult(rw, uploadWriteFailure(target.FileName, &http.MaxBytesError{Limit: h.UploadMaxBytes}))
-			} else {
-				http.Error(rw, "413 request entity too large", http.StatusRequestEntityTooLarge)
-			}
+			h.writeSingleUploadResult(rw, uploadWriteFailure(target.FileName, &http.MaxBytesError{Limit: h.UploadMaxBytes}))
 			return
 		}
 		r.Body = http.MaxBytesReader(rw, r.Body, h.UploadMaxBytes)
 	}
-	if target.FileName != "" {
-		if _, err := sanitizeUploadFilename(target.FileName); err != nil {
-			h.writeSingleUploadResult(rw, uploadFileResult{Name: target.FileName, Status: "error", Message: err.Error()})
-			return
-		}
+	if _, err := sanitizeUploadFilename(target.FileName); err != nil {
+		h.writeSingleUploadResult(rw, uploadFileResult{Name: target.FileName, Status: "error", Message: err.Error()})
+		return
 	}
-	// A filename in the URL is known before reading even the multipart headers.
-	if target.FileName != "" && !target.OneTimeUpload && (target.conditions != nil || h.UploadOverwrite) {
+	if !target.OneTimeUpload && (target.conditions != nil || h.UploadOverwrite) {
 		dir, _, err := h.openUploadDir(&target)
 		if err == nil {
 			target.original, err = h.snapshotUpload(r.Context(), dir, &target, target.FileName)
@@ -111,11 +105,22 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 		}
 	}
 
-	if rawFile {
-		h.writeSingleUploadResult(rw, h.storeUploadedContent(r.Context(), &target, target.FileName, r.Body))
-		return
+	var src io.Reader = r.Body
+	if id := r.Header.Get(progressIDHeader); id != "" {
+		key, valid := progressKey(r, id)
+		if !valid {
+			http.Error(rw, "invalid upload progress ID", http.StatusBadRequest)
+			return
+		}
+		counter := new(receivedBytes)
+		if _, active := h.uploadProgress.LoadOrStore(key, counter); active {
+			http.Error(rw, "upload progress ID already in use", http.StatusConflict)
+			return
+		}
+		defer h.uploadProgress.Delete(key)
+		src = io.TeeReader(src, counter)
 	}
-	h.handleMultipartUpload(rw, r, target)
+	h.writeSingleUploadResult(rw, h.storeUploadedContent(r.Context(), &target, target.FileName, src))
 }
 
 type uploadTarget struct {
@@ -127,13 +132,22 @@ type uploadTarget struct {
 	request       *security.RequestContext
 	original      *destinationVersion
 	conditions    *uploadConditions
-	snapshotBytes int64
-	// All parts of a multipart request share one duplicate-scan allowance.
-	scan     scanBudget
-	scanRoot os.FileInfo
+	scanRoot      os.FileInfo
 }
 
-var errSnapshotBudget = errors.New("existing files exceed the upload verification limit")
+var errUploadLength = errors.New("upload length differs from Content-Length")
+
+func (target *uploadTarget) copyBody(dst io.Writer, src io.Reader) (int64, error) {
+	size, err := io.Copy(dst, src)
+	if err == nil && target.request != nil && target.request.Req != nil {
+		if expected := target.request.Req.ContentLength; expected >= 0 && size != expected {
+			return size, errUploadLength
+		}
+	}
+	return size, err
+}
+
+var errSnapshotBudget = errors.New("existing file exceeds the upload verification limit")
 
 func (h *Handler) snapshotUpload(ctx context.Context, dir *os.Root, target *uploadTarget, name string) (*destinationVersion, error) {
 	rel := path.Join(target.RelDir, name)
@@ -170,13 +184,16 @@ func (h *Handler) snapshotUpload(ctx context.Context, dir *os.Root, target *uplo
 	if target.request != nil && security.CheckResolvedAuth(target.request, opened.resolvedRel) != nil {
 		return nil, os.ErrPermission
 	}
-	if h.UploadOverwrite && version.info.Size() > target.snapshotBytes {
+	limit := h.UploadMaxBytes
+	if limit <= 0 {
+		limit = 100 << 20
+	}
+	if h.UploadOverwrite && version.info.Size() > limit {
 		return nil, errSnapshotBudget
 	}
 	// A successful overwrite requires two stable reads of the old inode, one
 	// before receiving this file and another immediately before publication.
 	if h.UploadOverwrite {
-		target.snapshotBytes -= version.info.Size()
 		release, err := guardRemoval(opened.file)
 		if err == nil {
 			defer release()
@@ -266,203 +283,6 @@ func (h *Handler) withUploadPolicy(target uploadTarget) (uploadTarget, error) {
 	return target, nil
 }
 
-type formUpload struct {
-	name       string
-	spool      string
-	info       os.FileInfo
-	original   *destinationVersion
-	versionErr error
-}
-
-type duplicateUploadName string
-
-func (duplicateUploadName) Error() string { return "duplicate destination in upload" }
-
-func (h *Handler) handleMultipartUpload(rw *logging.ResponseWriter, r *http.Request, target uploadTarget) {
-	// Keep parser spools private even when TMPDIR is inside the served tree.
-	// Stage the complete form before publishing any part of an oversized or
-	// interrupted request.
-	dir, err := newTempPrivateDir("form")
-	if err != nil {
-		http.Error(rw, "cannot stage upload", http.StatusInternalServerError)
-		return
-	}
-	defer dir.close()
-	staged := make(map[string]os.FileInfo)
-	defer func() {
-		for name, expected := range staged {
-			current, err := dir.Root.Lstat(name)
-			if err == nil && sameVersion(expected, current) && sameChangeTime(expected, current) {
-				_ = dir.Root.Remove(name)
-			}
-		}
-	}()
-	var snapshot func(string) (*destinationVersion, error)
-	if h.UploadOverwrite && !target.OneTimeUpload {
-		dest, _, err := h.openUploadDir(&target)
-		if err != nil {
-			http.NotFound(rw, r)
-			return
-		}
-		defer dest.Close()
-		snapshot = func(name string) (*destinationVersion, error) {
-			if target.FileName != "" {
-				return target.original, nil
-			}
-			if _, err := sanitizeUploadFilename(name); err != nil {
-				return nil, nil // Report this part through the usual per-file validation.
-			}
-			return h.snapshotUpload(r.Context(), dest, &target, name)
-		}
-	}
-	files, err := readUploadForm(r, dir.Root, staged, !target.OneTimeUpload, snapshot)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		var duplicate duplicateUploadName
-		switch {
-		case errors.As(err, &duplicate):
-			h.writeSingleUploadResult(rw, uploadFileResult{Name: string(duplicate), Status: "error", Message: err.Error()})
-		case errors.Is(err, errSnapshotBudget):
-			h.writeSingleUploadResult(rw, uploadWriteFailure(target.FileName, err))
-		case errors.Is(err, errUploadEncoding):
-			http.Error(rw, err.Error(), http.StatusUnsupportedMediaType)
-		case errors.As(err, &maxErr):
-			http.Error(rw, "413 request entity too large", http.StatusRequestEntityTooLarge)
-		default:
-			http.Error(rw, "400 bad request", http.StatusBadRequest)
-		}
-		return
-	}
-	if len(files) == 0 || (target.FileName != "" && len(files) != 1) {
-		message := "no files selected"
-		if target.FileName != "" {
-			message = "exactly one file is required for filename-in-URL uploads"
-		}
-		h.writeSingleUploadResult(rw, uploadFileResult{Name: target.FileName, Status: "error", Message: message})
-		return
-	}
-	resp := uploadResponse{}
-	status := http.StatusBadRequest
-	for _, file := range files {
-		if target.FileName == "" {
-			target.original = file.original
-		}
-		name := file.name
-		if target.FileName != "" {
-			name = target.FileName
-		}
-		result := h.storeFormFile(r.Context(), &target, name, dir.Root, file)
-		resp.Files = append(resp.Files, result)
-		if result.Status == "uploaded" {
-			resp.Uploaded++
-		} else {
-			resp.Failed++
-			if status != http.StatusServiceUnavailable {
-				status = uploadFailureStatus(result)
-			}
-		}
-	}
-	if resp.Failed == 0 {
-		status = http.StatusCreated
-	} else if resp.Uploaded > 0 {
-		status = http.StatusMultiStatus
-	}
-	h.writeUploadResponse(rw, status, resp)
-}
-
-func readUploadForm(r *http.Request, dir *os.Root, staged map[string]os.FileInfo, distinctNames bool, snapshot func(string) (*destinationVersion, error)) ([]formUpload, error) {
-	reader, err := r.MultipartReader()
-	if err != nil {
-		return nil, err
-	}
-	var files []formUpload
-	seen := make(map[string]bool)
-	for parts := 0; ; parts++ {
-		part, err := reader.NextRawPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		if parts >= 1000 {
-			return nil, fmt.Errorf("too many multipart fields")
-		}
-		if part.Header.Values("Content-Range") != nil {
-			return nil, fmt.Errorf("partial multipart uploads are not supported")
-		}
-		if !identityContentEncoding(part.Header.Values("Content-Encoding")) {
-			return nil, errUploadEncoding
-		}
-		var body io.Reader = part
-		encoding := part.Header.Values("Content-Transfer-Encoding")
-		if len(encoding) == 1 && strings.EqualFold(strings.TrimSpace(encoding[0]), "quoted-printable") {
-			body = quotedprintable.NewReader(part)
-		} else if !plainTransferEncoding(encoding) {
-			return nil, errUploadEncoding
-		}
-		if _, err := uploadMediaType(part.Header.Values("Content-Type")); err != nil {
-			return nil, err
-		}
-		// Parse the entire disposition before selecting or skipping a field.
-		// FormName suppresses parse errors and Header.Get picks the first
-		// of multiple values, which can silently discard part of a batch.
-		dispositions := part.Header.Values("Content-Disposition")
-		if len(dispositions) != 1 {
-			return nil, fmt.Errorf("expected a single multipart disposition")
-		}
-		disposition, params, err := mime.ParseMediaType(dispositions[0])
-		if err != nil || disposition != "form-data" || params["name"] == "" {
-			return nil, fmt.Errorf("invalid multipart disposition")
-		}
-		field := params["name"]
-		if field != "file" && field != "files" {
-			continue
-		}
-		// Part.FileName strips path components. Validate the actual submitted
-		// filename so a malformed name cannot silently select another file.
-		if params["filename"] == "" {
-			continue
-		}
-		file := formUpload{name: params["filename"]}
-		if distinctNames {
-			if seen[file.name] {
-				return nil, duplicateUploadName(file.name)
-			}
-			seen[file.name] = true
-		}
-		if snapshot != nil {
-			file.original, file.versionErr = snapshot(file.name)
-			if errors.Is(file.versionErr, errSnapshotBudget) {
-				return nil, file.versionErr
-			}
-		}
-		spool := strconv.Itoa(parts)
-		f, err := dir.OpenFile(spool, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			return nil, err
-		}
-		_, copyErr := io.Copy(f, body)
-		file.info, err = f.Stat()
-		if err == nil {
-			staged[spool] = file.info
-		}
-		err = errors.Join(copyErr, err, f.Close())
-		if err != nil {
-			return nil, err
-		}
-		file.spool = spool
-		files = append(files, file)
-	}
-	// Count any MIME epilogue against the configured request size as well.
-	if _, err := io.Copy(io.Discard, r.Body); err != nil {
-		return nil, err
-	}
-	return files, nil
-}
-
-var errUploadEncoding = errors.New("unsupported upload encoding")
-
 func uploadMediaType(values []string) (string, error) {
 	if len(values) == 0 {
 		return "", nil
@@ -501,25 +321,6 @@ func plainTransferEncoding(values []string) bool {
 	return false
 }
 
-func (h *Handler) storeFormFile(ctx context.Context, target *uploadTarget, name string, dir *os.Root, file formUpload) uploadFileResult {
-	if file.versionErr != nil {
-		return uploadWriteFailure(name, file.versionErr)
-	}
-	if _, err := sanitizeUploadFilename(name); err != nil {
-		return uploadFileResult{Name: name, Status: "error", Message: err.Error()}
-	}
-	src, err := dir.OpenFile(file.spool, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return uploadFileResult{Name: name, Status: "error", Message: "failed to read uploaded file"}
-	}
-	defer src.Close()
-	info, err := src.Stat()
-	if err != nil || !sameVersion(file.info, info) || !sameChangeTime(file.info, info) {
-		return uploadFileResult{Name: name, Status: "error", Message: "staged upload changed"}
-	}
-	return h.storeUploadedContent(ctx, target, name, src)
-}
-
 func (h *Handler) writeSingleUploadResult(rw *logging.ResponseWriter, result uploadFileResult) {
 	resp := uploadResponse{Files: []uploadFileResult{result}}
 	status := http.StatusCreated
@@ -529,7 +330,12 @@ func (h *Handler) writeSingleUploadResult(rw *logging.ResponseWriter, result upl
 		resp.Failed = 1
 		status = uploadFailureStatus(result)
 	}
-	h.writeUploadResponse(rw, status, resp)
+	if status == http.StatusServiceUnavailable {
+		rw.Header().Set("Retry-After", "1")
+	}
+	rw.Header().Set("Content-Type", "application/json")
+	rw.WriteHeader(status)
+	_ = json.NewEncoder(rw).Encode(resp)
 }
 
 func (h *Handler) storeUploadedContent(ctx context.Context, target *uploadTarget, name string, src io.Reader) uploadFileResult {
@@ -580,13 +386,9 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 	}
 	defer temp.Close()
 	hasher := sha256.New()
-	size, err := io.Copy(io.MultiWriter(temp, hasher), src)
+	size, err := target.copyBody(io.MultiWriter(temp, hasher), src)
 	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			return uploadFileResult{Name: originalName, Status: "error", Message: "request entity too large", HTTPStatus: http.StatusRequestEntityTooLarge}
-		}
-		return uploadFileResult{Name: originalName, Status: "error", Message: "failed to write file"}
+		return uploadWriteFailure(originalName, err)
 	}
 
 	hash := hex.EncodeToString(hasher.Sum(nil))
@@ -614,7 +416,7 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 	if err != nil {
 		return uploadFileResult{Name: originalName, Status: "error", Message: "upload failed"}
 	}
-	target.scan.limit = max(target.scan.limit, coldScanBytes, size)
+	budget := scanBudget{limit: max(coldScanBytes, size)}
 	visible := func(name string, info os.FileInfo) bool {
 		rel := path.Join(filepath.ToSlash(scope), name)
 		if rel == "." {
@@ -626,7 +428,7 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 			return false
 		}
 		full, resolved, aliases, err := h.resolveTransferPath(rel)
-		if err != nil || !h.isOneTimeUploadDir(full) || h.checkReadACLs(ctx, rel, resolved, aliases) != nil {
+		if err != nil || !h.isOneTimeUploadDir(full) || h.checkReadACLs(ctx, rel, resolved, aliases, info) != nil {
 			return false
 		}
 		current, err := h.LstatResolved(resolved)
@@ -644,7 +446,7 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 		}
 		return true
 	}
-	if exists, err := h.duplicates.contains(ctx, drop, scope, size, temp, &target.scan, visible); err != nil {
+	if exists, err := h.duplicates.contains(ctx, drop, scope, size, temp, &budget, visible); err != nil {
 		if errors.Is(err, errScanBusy) {
 			return uploadFileResult{Name: originalName, Status: "error", Message: errScanBusy.Error(), HTTPStatus: http.StatusServiceUnavailable}
 		}
@@ -711,6 +513,8 @@ func uploadWriteFailure(name string, err error) uploadFileResult {
 	result := uploadFileResult{Name: name, Status: "error", Message: "failed to write file"}
 	var maxErr *http.MaxBytesError
 	switch {
+	case errors.Is(err, errUploadLength):
+		result.Message = errUploadLength.Error()
 	case errors.Is(err, errSnapshotBudget):
 		result.Message = errSnapshotBudget.Error()
 		result.HTTPStatus = http.StatusRequestEntityTooLarge
@@ -764,6 +568,8 @@ func (h *Handler) checkUploadACLs(ctx context.Context, relPath string) error {
 		return fmt.Errorf("path is protected")
 	case security.PathACLTemporary:
 		return fmt.Errorf("reserved filename")
+	case security.PathACLSpelling:
+		return fmt.Errorf("cannot verify filename spelling")
 	}
 
 	if !h.IsRequestAuthorized(relPath, h.AllowDotFiles) {
@@ -808,16 +614,4 @@ func (h *Handler) openUploadDir(target *uploadTarget) (*os.Root, string, error) 
 		return nil, "", fmt.Errorf("upload directory changed during authorization")
 	}
 	return dir, canonical, nil
-}
-
-func (h *Handler) writeUploadResponse(rw *logging.ResponseWriter, status int, resp uploadResponse) {
-	for _, file := range resp.Files {
-		if file.HTTPStatus == http.StatusServiceUnavailable {
-			rw.Header().Set("Retry-After", "1")
-			break
-		}
-	}
-	rw.Header().Set("Content-Type", "application/json")
-	rw.WriteHeader(status)
-	_ = json.NewEncoder(rw).Encode(resp)
 }

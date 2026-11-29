@@ -1,13 +1,11 @@
 package handler
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -39,34 +37,6 @@ func newTestHandler(t *testing.T, dir string) *Handler {
 		Tree:   testTree(t, dir),
 		Logger: log.New(io.Discard, "", 0),
 	}
-}
-
-type uploadFixture struct {
-	Name    string
-	Content string
-}
-
-func newUploadRequest(t *testing.T, target string, files []uploadFixture) *http.Request {
-	t.Helper()
-
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	for _, file := range files {
-		part, err := writer.CreateFormFile("files", file.Name)
-		if err != nil {
-			t.Fatalf("create form file: %v", err)
-		}
-		if _, err := io.WriteString(part, file.Content); err != nil {
-			t.Fatalf("write form file: %v", err)
-		}
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close multipart writer: %v", err)
-	}
-
-	req := httptest.NewRequest(http.MethodPost, target, &body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	return req
 }
 
 func newRawUploadRequest(target string, body string) *http.Request {
@@ -572,35 +542,29 @@ func TestHandlerListingFiltersEntries(t *testing.T) {
 	}
 }
 
-func TestHandlerUploadMultipleFiles(t *testing.T) {
-	dir := t.TempDir()
-	h := newTestHandler(t, dir)
-	h.UploadEnabled = true
-	h.UploadMaxBytes = 1024 * 1024
-
-	req := newUploadRequest(t, "/", []uploadFixture{
-		{Name: "first.txt", Content: "one"},
-		{Name: "second.txt", Content: "two"},
-	})
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	if rr.Code != http.StatusCreated {
-		t.Fatalf("expected 201, got %d body=%q", rr.Code, rr.Body.String())
-	}
-
-	payload := parseUploadResponse(t, rr)
-	if payload.Uploaded != 2 || payload.Failed != 0 {
-		t.Fatalf("unexpected upload summary: %+v", payload)
-	}
-
-	for _, file := range []uploadFixture{{Name: "first.txt", Content: "one"}, {Name: "second.txt", Content: "two"}} {
-		data, err := os.ReadFile(filepath.Join(dir, file.Name))
-		if err != nil {
-			t.Fatalf("read uploaded file %s: %v", file.Name, err)
-		}
-		if string(data) != file.Content {
-			t.Fatalf("uploaded file %s content = %q, want %q", file.Name, string(data), file.Content)
+func TestMultipartUploadRejectedBeforeReading(t *testing.T) {
+	for _, target := range []string{"/", "/existing", "/new"} {
+		for _, drop := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/drop=%t", target, drop), func(t *testing.T) {
+				root := t.TempDir()
+				reviewWrite(t, filepath.Join(root, "existing"), "original")
+				h := newTestHandler(t, root)
+				h.UploadEnabled, h.UploadOverwrite = true, true
+				if drop {
+					h.OneTimeUploadDirs = []string{root}
+				}
+				req := httptest.NewRequest(http.MethodPost, target, duringRead(func() { t.Fatal("read multipart body") }))
+				req.Header.Set("Content-Type", "Multipart/Form-Data; boundary=example")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+				if w.Code != http.StatusUnsupportedMediaType {
+					t.Fatalf("POST %s: %d %s", target, w.Code, w.Body)
+				}
+				requireContent(t, filepath.Join(root, "existing"), "original")
+				if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
+					t.Fatalf("directory after rejection: %v, %v", entries, err)
+				}
+			})
 		}
 	}
 }
@@ -904,21 +868,12 @@ func TestHandlerUploadRespectsFilterAndHtaccessBlock(t *testing.T) {
 	h.UploadEnabled = true
 	h.FilterGlobs = []string{"*.log"}
 
-	req := newUploadRequest(t, "/", []uploadFixture{
-		{Name: "visible.log", Content: "blocked"},
-		{Name: ".htaccess", Content: "username: a\npassword: b\n"},
-		{Name: "ok.txt", Content: "ok"},
-	})
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-
-	if rr.Code != http.StatusMultiStatus {
-		t.Fatalf("expected 207, got %d body=%q", rr.Code, rr.Body.String())
-	}
-
-	payload := parseUploadResponse(t, rr)
-	if payload.Uploaded != 1 || payload.Failed != 2 {
-		t.Fatalf("unexpected upload summary: %+v", payload)
+	for name, want := range map[string]int{"visible.log": 404, ".htaccess": 404, "ok.txt": 201} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newRawUploadRequest("/"+name, "ok"))
+		if w.Code != want {
+			t.Fatalf("POST %s: %d %s", name, w.Code, w.Body)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(dir, "visible.log")); !os.IsNotExist(err) {
 		t.Fatalf("expected filtered file to be blocked, stat err=%v", err)
@@ -938,7 +893,7 @@ func TestHandlerUploadRequiresAuth(t *testing.T) {
 	h.Username = "user"
 	h.Password = "pass"
 
-	req := newUploadRequest(t, "/", []uploadFixture{{Name: "first.txt", Content: "one"}})
+	req := newRawUploadRequest("/first.txt", "one")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -951,7 +906,7 @@ func TestHandlerUploadDisabled(t *testing.T) {
 	dir := t.TempDir()
 	h := newTestHandler(t, dir)
 
-	req := newUploadRequest(t, "/", []uploadFixture{{Name: "first.txt", Content: "one"}})
+	req := newRawUploadRequest("/first.txt", "one")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -966,7 +921,7 @@ func TestHandlerUploadMaxBytesLimit(t *testing.T) {
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 8
 
-	req := newUploadRequest(t, "/", []uploadFixture{{Name: "big.txt", Content: "this is larger than eight bytes"}})
+	req := newRawUploadRequest("/big.txt", "this is larger than eight bytes")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1010,7 +965,7 @@ func TestHandlerUploadUnlimitedWhenMaxBytesZero(t *testing.T) {
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 0
 
-	req := newUploadRequest(t, "/", []uploadFixture{{Name: "big.txt", Content: strings.Repeat("x", 2048)}})
+	req := newRawUploadRequest("/big.txt", strings.Repeat("x", 2048))
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 
@@ -1033,7 +988,7 @@ func TestHandlerUploadRootAllowedWhenServeDirHasDotPathSegment(t *testing.T) {
 	h.UploadEnabled = true
 	h.UploadMaxBytes = 1024 * 1024
 
-	req := newUploadRequest(t, "/", []uploadFixture{{Name: "roman2.py", Content: "print('ok')\n"}})
+	req := newRawUploadRequest("/roman2.py", "print('ok')\n")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 

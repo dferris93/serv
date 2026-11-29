@@ -37,6 +37,7 @@ type Handler struct {
 	TrustProxyHeaders   bool
 	Logger              *log.Logger
 
+	uploadProgress sync.Map // uploadProgressKey to *receivedBytes, only while the POST is active
 	duplicates     duplicateIndex
 	protectLogOnce sync.Once
 	transferMu     sync.Mutex
@@ -68,8 +69,8 @@ func (h *Handler) protectLogFile() {
 	if h.Logger == nil {
 		return
 	}
-	f, ok := h.Logger.Writer().(*os.File)
-	if !ok {
+	f := logging.LogFile(h.Logger.Writer())
+	if f == nil {
 		return
 	}
 	info, err := f.Stat()
@@ -135,6 +136,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodPost {
 		h.handleUpload(rw, r, &ctx)
+		h.logRequest(r, rw)
+		return
+	}
+
+	if r.Method == http.MethodHead && r.Header.Get(progressIDHeader) != "" {
+		h.serveUploadProgress(rw, r)
 		h.logRequest(r, rw)
 		return
 	}
@@ -260,10 +267,11 @@ func requestNeedsDirectory(path string) bool {
 }
 
 type openedPath struct {
-	file        *os.File
-	info        os.FileInfo
-	fullPath    string
-	resolvedRel string
+	file         *os.File
+	info         os.FileInfo
+	fullPath     string
+	requestedRel string
+	resolvedRel  string
 }
 
 func (h *Handler) openAuthorizedPath(ctx context.Context, relPath string) (*openedPath, error) {
@@ -271,8 +279,12 @@ func (h *Handler) openAuthorizedPath(ctx context.Context, relPath string) (*open
 	if err != nil {
 		return nil, err
 	}
-	if err := h.checkReadACLs(ctx, relPath, resolvedRel, aliases); err != nil {
+	expected, err := h.LstatResolved(resolvedRel)
+	if err != nil {
 		return nil, err
+	}
+	if !expected.Mode().IsRegular() && !expected.IsDir() {
+		return nil, fmt.Errorf("path is not a regular file or directory")
 	}
 	file, err := h.OpenResolved(resolvedRel)
 	if err != nil {
@@ -290,8 +302,8 @@ func (h *Handler) openAuthorizedPath(ctx context.Context, relPath string) (*open
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() && !info.IsDir() {
-		return nil, fmt.Errorf("path is not a regular file or directory")
+	if !os.SameFile(expected, info) || expected.Mode().Type() != info.Mode().Type() {
+		return nil, fmt.Errorf("path changed before opening")
 	}
 	if info.Mode().IsRegular() {
 		if stat := info.Sys().(*syscall.Stat_t); stat.Nlink > 1 && (!h.AllowInsecure ||
@@ -299,10 +311,10 @@ func (h *Handler) openAuthorizedPath(ctx context.Context, relPath string) (*open
 			return nil, fmt.Errorf("hardlink detected")
 		}
 	}
-	for _, sensitive := range h.Sensitive {
-		if sensitive.Info != nil && os.SameFile(info, sensitive.Info) {
-			return nil, fmt.Errorf("path is protected")
-		}
+	// Check the actual descriptor before using it. In insecure mode its inode
+	// and link count select the permitted same-directory hardlink inventory.
+	if err := h.checkReadACLs(ctx, relPath, resolvedRel, aliases, info); err != nil {
+		return nil, err
 	}
 
 	currentPath, _, currentAliases, err := h.resolveTransferPath(relPath)
@@ -313,12 +325,14 @@ func (h *Handler) openAuthorizedPath(ctx context.Context, relPath string) (*open
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(info, pathInfo) {
+	if !os.SameFile(info, pathInfo) || (info.Mode().IsRegular() &&
+		(!sameVersion(info, pathInfo) || !sameChangeTime(info, pathInfo) ||
+			info.Sys().(*syscall.Stat_t).Nlink != pathInfo.Sys().(*syscall.Stat_t).Nlink)) {
 		return nil, fmt.Errorf("path changed during authorization")
 	}
 
 	closeOnError = false
-	return &openedPath{file: file, info: info, fullPath: fullPath, resolvedRel: resolvedRel}, nil
+	return &openedPath{file: file, info: info, fullPath: fullPath, requestedRel: relPath, resolvedRel: resolvedRel}, nil
 }
 
 func (h *Handler) resolveTransferPath(relPath string) (string, string, []string, error) {
@@ -384,8 +398,9 @@ func (h *Handler) transferAlias(dir, name string) bool {
 	return err == nil && os.SameFile(expected, actual)
 }
 
-func (h *Handler) checkReadACLs(ctx context.Context, relPath, resolvedRel string, aliases []string) error {
+func (h *Handler) checkReadACLs(ctx context.Context, relPath, resolvedRel string, aliases []string, info os.FileInfo) error {
 	reason := security.EvaluateResolvedPathACL(security.PathACLContext{
+		TargetInfo:    info,
 		Tree:          h.Tree,
 		RelPath:       relPath,
 		AllowDotFiles: h.AllowDotFiles,

@@ -1,12 +1,11 @@
-//go:build aix || dragonfly || linux || openbsd || solaris
-
 package handler
 
 import (
 	"os"
-	"syscall"
+
+	"serv/internal/security"
 )
 
 func sameChangeTime(a, b os.FileInfo) bool {
-	return a.Sys().(*syscall.Stat_t).Ctim == b.Sys().(*syscall.Stat_t).Ctim
+	return security.SameChangeTime(a, b)
 }

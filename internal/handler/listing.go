@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -25,15 +26,15 @@ type dirEntry struct {
 }
 
 type dirListingData struct {
-	Title           string
-	Path            string
-	ParentHref      string
-	HasParent       bool
-	Entries         []dirEntry
-	GeneratedAt     string
-	UploadEnabled   bool
-	BatchOverwrites bool
-	ShowListing     bool
+	Title          string
+	Path           string
+	ParentHref     string
+	HasParent      bool
+	Entries        []dirEntry
+	GeneratedAt    string
+	UploadEnabled  bool
+	SingleFileOnly bool
+	ShowListing    bool
 }
 
 var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doctype html>
@@ -272,6 +273,11 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
       cursor: wait;
     }
 
+    #upload-progress {
+      width: 100%;
+      accent-color: var(--link);
+    }
+
     .upload-status {
       margin: 0;
     }
@@ -324,16 +330,18 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
     </div>
     {{if .UploadEnabled}}
     <div class="upload-panel">
-      <form id="upload-form" class="upload-form" method="post" enctype="multipart/form-data">
+      <form id="upload-form" class="upload-form" method="post">
         <label id="upload-zone" class="upload-zone" for="upload-input">
-          <strong>Drop files to upload</strong>
-          <span>or choose files from disk</span>
+          <strong>{{if .SingleFileOnly}}Drop one file to upload{{else}}Drop files to upload{{end}}</strong>
+          <span>or choose {{if .SingleFileOnly}}a file{{else}}files{{end}} from disk</span>
         </label>
         <div class="upload-actions">
-          <input id="upload-input" class="upload-input" type="file" name="files" multiple>
-          <button id="upload-submit" class="upload-submit" type="submit">Upload selected files</button>
+          <input id="upload-input" class="upload-input" type="file"{{if not .SingleFileOnly}} multiple{{end}}>
+          <button id="upload-submit" class="upload-submit" type="submit" disabled>Upload</button>
         </div>
-        <p id="upload-status" class="upload-status muted">No files selected.</p>
+        <noscript>Enable JavaScript to upload files in your browser.</noscript>
+        <progress id="upload-progress" aria-label="File upload progress" max="100" value="0" hidden></progress>
+        <p id="upload-status" role="status" class="upload-status muted">No files selected.</p>
         <ul id="upload-results" class="upload-results"></ul>
       </form>
     </div>
@@ -387,6 +395,8 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
       var submit = document.getElementById("upload-submit");
       var status = document.getElementById("upload-status");
       var results = document.getElementById("upload-results");
+      var progress = document.getElementById("upload-progress");
+      submit.disabled = false;
       var selectionVersion = 0;
 
       function renderResults(files) {
@@ -423,6 +433,71 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
         return window.location.origin + basePath + encodeURIComponent(fileName);
       }
 
+      async function sendFile(file) {
+        var url = buildUploadURL(file.name);
+        var id = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (byte) {
+          return byte.toString(16).padStart(2, "0");
+        }).join("");
+        var headers = {"Serv-Upload-ID": id};
+        var poll = new AbortController();
+        var timer;
+        function showProgress(received) {
+          var percent = file.size ? Math.min(100, Math.floor(100 * received / file.size)) : 100;
+          progress.value = percent;
+          status.textContent = percent === 100
+            ? file.name + " — waiting for server confirmation…"
+            : file.name + " — " + percent + "% received";
+        }
+        async function checkProgress() {
+          try {
+            var response = await fetch(url, {
+              method: "HEAD", headers: headers, redirect: "error", cache: "no-store", signal: poll.signal
+            });
+            if (response.status === 204 && !poll.signal.aborted) {
+              showProgress(Number(response.headers.get("Serv-Upload-Received")));
+            }
+          } catch {
+            // The POST determines success even if a progress update is unavailable.
+          }
+          if (!poll.signal.aborted && progress.value < 100) {
+            timer = setTimeout(checkProgress, 500);
+          }
+        }
+
+        progress.hidden = false;
+        showProgress(0);
+        if (file.size) {
+          timer = setTimeout(checkProgress, 300);
+        }
+        try {
+          var response = await fetch(url, {
+            method: "POST", headers: {...headers, "Content-Type": "application/octet-stream"},
+            redirect: "error", body: file
+          });
+          var payload = await response.json().catch(function () { return null; });
+          var result = payload && Array.isArray(payload.files) && payload.files.length === 1 && payload.files[0];
+          var confirmed = result && result.status === "uploaded" && typeof result.name === "string" &&
+            result.name.length > 0 && payload.uploaded === 1 && payload.failed === 0;
+          {{if .ShowListing}}confirmed = confirmed && result.name === file.name;{{end}}
+          if (response.status === 201 && confirmed) {
+            progress.value = 100;
+            return result;
+          }
+          var retryable = response.status === 503 && result && result.status === "error" &&
+            result.name === file.name && payload.uploaded === 0 && payload.failed === 1;
+          if ((response.status >= 400 && response.status < 500) || retryable) {
+            return {name: file.name, status: "error", message: result && result.message || "Upload failed (HTTP " + response.status + ")"};
+          }
+          // The server may have published the file before its confirmation was lost.
+          return {name: file.name, status: "unconfirmed", message: "Storage unconfirmed (HTTP " + response.status + "). Check the destination before retrying."};
+        } catch {
+          return {name: file.name, status: "unconfirmed", message: "No confirmation received. Check the destination before retrying."};
+        } finally {
+          poll.abort();
+          clearTimeout(timer);
+        }
+      }
+
       async function upload(files) {
         if (submit.disabled) {
           return;
@@ -434,11 +509,19 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
         }
 
         files = Array.from(files);
-        {{if .ShowListing}}
+        {{if .SingleFileOnly}}
+        if (files.length > 1) {
+          results.textContent = "";
+          progress.hidden = true;
+          status.textContent = "Upload one file at a time when overwrites are enabled.";
+          return;
+        }
+        {{else if .ShowListing}}
         var names = new Set();
         for (var file of files) {
           if (names.has(file.name)) {
             results.textContent = "";
+            progress.hidden = true;
             status.textContent = "Two selected files have the same name: " + file.name + ". Rename one and try again.";
             return;
           }
@@ -446,6 +529,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
         }
         {{end}}
         submit.disabled = true;
+        input.disabled = true;
         zone.classList.add("uploading");
         status.textContent = "Uploading 0/" + files.length + " file(s)...";
         results.innerHTML = "";
@@ -453,62 +537,24 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
         try {
           var uploaded = 0;
           var failed = 0;
+          var unconfirmed = 0;
           var fileResults = [];
-          var groups = Array.from(files, function (file) { return [file]; });
-          {{if .BatchOverwrites}}
-          // Stage all target versions together, including names the destination
-          // filesystem may treat as aliases.
-          if (files.length > 1) {
-            groups = [Array.from(files)];
-          }
-          {{end}}
-          for (var i = 0; i < groups.length; i++) {
-            var group = groups[i];
-            var body = group[0];
-            var url = buildUploadURL(body.name);
-            if (group.length > 1) {
-              body = new FormData();
-              for (var item of group) {
-                body.append("files", item, item.name);
-              }
-              url = buildUploadURL("");
-              status.textContent = "Uploading " + group.length + " files...";
+          for (var file of files) {
+            var result = await sendFile(file);
+            fileResults.push(result);
+            if (result.status === "uploaded") {
+              uploaded++;
+            } else if (result.status === "unconfirmed") {
+              unconfirmed++;
             } else {
-              status.textContent = "Uploading " + (i + 1) + "/" + files.length + " file(s)...";
-            }
-
-            try {
-              var response = await fetch(url, {
-                method: "POST",
-                redirect: "error",
-                body: body
-              });
-              var text = await response.text();
-              var payload = null;
-              try {
-                payload = JSON.parse(text);
-              } catch (e) {
-                payload = null;
-              }
-
-              if (!payload || !payload.files || payload.files.length === 0) {
-                throw new Error("upload failed (HTTP " + response.status + ")");
-              }
-
-              uploaded += payload.uploaded || 0;
-              failed += payload.failed || 0;
-              fileResults = fileResults.concat(payload.files);
-            } catch (err) {
-              for (var item of group) {
-                fileResults.push({name: item.name, status: "error", message: err.message || "upload failed"});
-              }
-              failed += group.length;
+              failed++;
             }
           }
 
+          progress.hidden = uploaded !== files.length;
           renderResults(fileResults);
-          status.textContent = "Uploaded " + uploaded + ", failed " + failed + ".";
-          if (uploaded > 0 && failed === 0) {
+          status.textContent = "Uploaded " + uploaded + ", failed " + failed + (unconfirmed ? ", unconfirmed " + unconfirmed : "") + ".";
+          if (uploaded === files.length) {
             setTimeout(function () {
               if (version === selectionVersion) {
                 window.location.reload();
@@ -518,6 +564,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
         } catch (err) {
           status.textContent = err.message || "Upload failed.";
         } finally {
+          input.disabled = false;
           submit.disabled = false;
           zone.classList.remove("uploading");
         }
@@ -530,6 +577,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
 
       input.addEventListener("change", function () {
         selectionVersion++;
+        progress.hidden = true;
         setSelectionMessage(input.files);
       });
 
@@ -590,7 +638,7 @@ func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, opened *
 		listing = make([]dirEntry, 0, len(names))
 		hardlinks := security.HardlinkDirectory{Dir: opened.resolvedRel}
 		spellings := security.SpellingChecks{Context: r.Context()}
-		if len(h.FilterGlobs) != 0 {
+		if len(h.FilterGlobs) != 0 || slices.ContainsFunc(names, security.NeedsStoredSpelling) {
 			spellings.UseListing(opened.resolvedRel, names)
 		}
 		for _, name := range names {
@@ -665,13 +713,13 @@ func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, opened *
 	})
 
 	data := dirListingData{
-		Title:           "Index of " + r.URL.Path,
-		Path:            r.URL.Path,
-		Entries:         listing,
-		GeneratedAt:     time.Now().Format("Jan 02, 2006 15:04"),
-		UploadEnabled:   h.UploadEnabled || hideListing,
-		BatchOverwrites: h.UploadOverwrite && !hideListing,
-		ShowListing:     !hideListing,
+		Title:          "Index of " + r.URL.Path,
+		Path:           r.URL.Path,
+		Entries:        listing,
+		GeneratedAt:    time.Now().Format("Jan 02, 2006 15:04"),
+		UploadEnabled:  h.UploadEnabled || hideListing,
+		SingleFileOnly: h.UploadOverwrite && !hideListing,
+		ShowListing:    !hideListing,
 	}
 
 	if r.URL.Path != "/" && !hideListing {

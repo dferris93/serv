@@ -17,6 +17,43 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestOneTimeDownloadRenameRestrictions(t *testing.T) {
+	attribute := func(flag uint64) unix.Statx_t {
+		return unix.Statx_t{Attributes: flag, Attributes_mask: flag}
+	}
+	mount := func(id uint64) unix.Statx_t {
+		return unix.Statx_t{Mask: unix.STATX_MNT_ID, Mnt_id: id}
+	}
+	ordinary := unix.Statx_t{}
+	for _, tc := range []struct {
+		name         string
+		file, parent unix.Statx_t
+		restricted   bool
+	}{
+		{"ordinary", ordinary, ordinary, false},
+		{"immutable file", attribute(unix.STATX_ATTR_IMMUTABLE), ordinary, true},
+		{"append-only file", attribute(unix.STATX_ATTR_APPEND), ordinary, true},
+		{"immutable parent", ordinary, attribute(unix.STATX_ATTR_IMMUTABLE), true},
+		{"append-only parent", ordinary, attribute(unix.STATX_ATTR_APPEND), true},
+		{"file mount point", attribute(unix.STATX_ATTR_MOUNT_ROOT), ordinary, true},
+		{"parent mount point", ordinary, attribute(unix.STATX_ATTR_MOUNT_ROOT), false},
+		{"unsupported file attribute", unix.Statx_t{Attributes: unix.STATX_ATTR_IMMUTABLE}, ordinary, false},
+		{"unsupported parent attribute", ordinary, unix.Statx_t{Attributes: unix.STATX_ATTR_APPEND}, false},
+		{"different major device", unix.Statx_t{Dev_major: 1}, ordinary, true},
+		{"different minor device", unix.Statx_t{Dev_minor: 1}, ordinary, true},
+		{"same mount", mount(20), mount(20), false},
+		{"same device on distinct mounts", mount(20), mount(21), true},
+		{"file mount ID unavailable", ordinary, mount(21), false},
+		{"parent mount ID unavailable", mount(20), ordinary, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := downloadRenameRestricted(tc.file, tc.parent); got != tc.restricted {
+				t.Errorf("restricted = %t, want %t", got, tc.restricted)
+			}
+		})
+	}
+}
+
 func TestConcurrentDropUploadBusyForEitherContent(t *testing.T) {
 	root := t.TempDir()
 	h := newTestHandler(t, root)

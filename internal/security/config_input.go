@@ -45,7 +45,7 @@ func ReadConfigInput(path string, protected []SensitiveFile) ([]byte, error) {
 		}
 		found := false
 		for _, input := range protected {
-			if input.ConfiguredPath == abs && os.SameFile(info, input.Info) {
+			if input.ConfiguredPath == abs && sameInputVersion(info, input.Info) {
 				found = true
 				break
 			}
@@ -68,8 +68,16 @@ func ReadConfigInput(path string, protected []SensitiveFile) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) != info.Size() || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
+	current, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != info.Size() || !sameInputVersion(info, after) || !sameInputVersion(info, current) {
 		return nil, fmt.Errorf("configuration input %q changed while reading", path)
 	}
 	return data, nil
+}
+
+func sameInputVersion(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && SameChangeTime(a, b)
 }

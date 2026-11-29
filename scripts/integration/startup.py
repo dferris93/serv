@@ -64,6 +64,13 @@ class Startup(unittest.TestCase):
             (["-allowedips", "127.0.0.1/42"], "invalid allowed subnet"),
             (["-filter", "["], "invalid -filter"),
             (["-header", "missing delimiter"], "invalid -header"),
+            (["-redirect", "/from:/to", "-redirect", "/incomplete"], "-redirect"),
+            (["-redirect", "relative:/to"], "-redirect"),
+            (["-redirect", "/from: "], "-redirect"),
+            (["-redirect", "/from:/to\n"], "-redirect"),
+            (["-redirect", "/from:/bad%ZZ"], "-redirect"),
+            (["-redirect", "/from:https://[::1/"], "-redirect"),
+            (["-redirect", "/from:https://:8443/"], "-redirect"),
             (["-uploadmaxmb", "9000000000000"], "largest supported"),
             (["-otd", "missing"], "one-time download"),
             (["-otu", str(self.root)], "one-time upload"),
@@ -106,6 +113,47 @@ class Startup(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("protected inputs", result.stderr)
         self.assertFalse((self.root / "missing").exists())
+
+    def test_inherited_log_records_survive_startup(self):
+        # Service managers can pass two open descriptors for a persistent log.
+        # A literal password warning uses stdout, and a startup error uses stderr.
+        path = self.root / "combined.log"
+        previous = b"saved log records\n"
+        path.write_bytes(previous)
+        with path.open("r+b") as out, path.open("r+b") as diagnostic:
+            out.seek(2)
+            diagnostic.seek(5)
+            result = self.run_serv("-username", "reader", "-password", "fixture", "-port", "65536",
+                                   stdout=out, stderr=diagnostic)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual((out.tell(), diagnostic.tell()), (2, 5))
+        records = path.read_bytes()
+        self.assertTrue(records.startswith(previous))
+        self.assertIn(b"Warning: password provided", records[len(previous):])
+        self.assertIn(b"Error starting server", records[len(previous):])
+
+    def test_recovery_files_are_preserved_when_configuring_logs(self):
+        recovery = self.root / "site/.serv-upload-hold-fixture"
+        recovery.mkdir()
+        alias = self.root / "saved"
+        alias.symlink_to(recovery, target_is_directory=True)
+        report = recovery / "report"
+        original = b"report saved for recovery\n"
+        report.write_bytes(original)
+        for directory in (recovery, alias):
+            for name in ("report", "new.log"):
+                with self.subTest(directory=directory.name, name=name):
+                    result = self.run_serv("-log", str(directory / name))
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("Error opening log file", result.stderr)
+                    self.assertEqual(report.read_bytes(), original)
+                    self.assertFalse((recovery / "new.log").exists())
+
+        with report.open("r+b") as diagnostic:
+            result = self.run_serv("-unknown", stderr=diagnostic)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(diagnostic.tell(), 0)
+        self.assertEqual(report.read_bytes(), original)
 
 
 if __name__ == "__main__":

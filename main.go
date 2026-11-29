@@ -20,7 +20,8 @@ import (
 )
 
 func main() {
-	diagnostics := startupDiagnostics(os.Stderr, os.Args[1:])
+	diagnostics, closeDiagnostics := startupDiagnostics(os.Stderr, os.Args[1:])
+	defer closeDiagnostics()
 	log.SetOutput(diagnostics.Writer())
 	flag.CommandLine.SetOutput(diagnostics.Writer())
 	cfg, err := config.Parse()
@@ -56,10 +57,9 @@ func main() {
 	for _, input := range sensitiveFiles {
 		protected = append(protected, input.Info)
 	}
-	if diagnostics.Writer() == os.Stderr {
-		diagnostics = logging.NewDiagnosticLogger(os.Stderr, protected...)
-		log.SetOutput(diagnostics.Writer())
-	}
+	logging.ProtectDiagnostics(diagnostics, protected)
+	log.SetOutput(diagnostics.Writer())
+	flag.CommandLine.SetOutput(diagnostics.Writer())
 	logger, closeLog, err := logging.NewLogger(cfg.LogFile, protected...)
 	if err != nil {
 		log.Printf("Error opening log file: %v", err)
@@ -86,7 +86,7 @@ func main() {
 	}
 	// The handler protects its access log descriptor. Protect a separately
 	// redirected diagnostic stream as well, even after its file is renamed.
-	if file, ok := diagnostics.Writer().(*os.File); ok {
+	if file := logging.LogFile(diagnostics.Writer()); file != nil {
 		info, err := file.Stat()
 		if err != nil {
 			log.Fatalf("Error protecting diagnostic stream: %v", err)
@@ -164,7 +164,7 @@ func main() {
 
 // Flag parsing can itself print usage or exit on errors. Identify potential
 // input collisions before that first diagnostic, even for a malformed CLI.
-func startupDiagnostics(stderr *os.File, args []string) *log.Logger {
+func startupDiagnostics(stderr *os.File, args []string) (*log.Logger, func() error) {
 	var inputs []os.FileInfo
 	if info, err := stderr.Stat(); err == nil && info.Mode().IsRegular() {
 		for i, arg := range args {

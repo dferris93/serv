@@ -18,6 +18,7 @@ type Tree struct {
 }
 
 var ErrOutsideRoot = errors.New("path escapes serving root")
+var errPolicyAlias = errors.New("entry is the directory's policy file")
 
 // RootRelative strips a recognized absolute root prefix without cleaning any
 // symlink/.. in its suffix. The configured alias must still name the open root.
@@ -76,18 +77,18 @@ func rootSuffix(root, name string) (string, bool) {
 // root. Resolve links component by component so absolute in-tree links work
 // without reopening the serving directory by its original name.
 func (t Tree) Resolve(name string) (string, string, error) {
-	return t.resolve(name, nil, nil)
+	return t.resolve(name, nil, nil, false)
 }
 
 // ResolveLinks also returns each symlink encountered, in traversal order.
 // Intermediate aliases can have different policies from the final target.
 func (t Tree) ResolveLinks(name string) (string, string, []string, error) {
 	var links []string
-	full, rel, err := t.resolve(name, &links, nil)
+	full, rel, err := t.resolve(name, &links, nil, false)
 	return full, rel, links, err
 }
 
-func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks) (string, string, error) {
+func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks, verifyASCII bool) (string, string, error) {
 	base := t.Root.Name()
 	current := "."
 	pending := filepath.ToSlash(name)
@@ -121,8 +122,20 @@ func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks)
 		if err != nil {
 			return "", "", err
 		}
-		if spellings != nil && !spellings.permits(t, current, part) {
-			return "", "", errUnverifiedSpelling
+		if spellings != nil {
+			verifyPolicy := NeedsStoredSpelling(part)
+			if (verifyASCII || verifyPolicy) && !spellings.permits(t, current, part) {
+				return "", "", errUnverifiedSpelling
+			}
+			if verifyPolicy {
+				matches, err := MatchesPolicyEntry(next, info, t.LstatResolved)
+				if err != nil {
+					return "", "", errUnverifiedSpelling
+				}
+				if matches {
+					return "", "", errPolicyAlias
+				}
+			}
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
 			if pending != "" && !info.IsDir() {
@@ -206,7 +219,7 @@ func (t Tree) StatResolved(rel string) (os.FileInfo, error) {
 }
 
 func (t Tree) OpenResolved(rel string) (*os.File, error) {
-	const flags = os.O_RDONLY | syscall.O_NONBLOCK
+	const flags = os.O_RDONLY | syscall.O_NONBLOCK | syscall.O_NOFOLLOW | syscall.O_NOCTTY
 	if filepath.IsLocal(rel) {
 		return t.Root.OpenFile(rel, flags, 0)
 	}

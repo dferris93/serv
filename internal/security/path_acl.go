@@ -3,10 +3,13 @@ package security
 import (
 	"errors"
 	"io"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 type PathACLReason string
@@ -14,7 +17,23 @@ type PathACLReason string
 const UploadTempPrefix = ".serv-upload-"
 
 func IsUploadTempName(name string) bool {
-	return len(name) >= len(UploadTempPrefix) && strings.EqualFold(name[:len(UploadTempPrefix)], UploadTempPrefix)
+	if len(name) < len(UploadTempPrefix) || name[0] != '.' {
+		return false
+	}
+	if strings.HasPrefix(name, UploadTempPrefix) {
+		return true
+	}
+	// A case-equivalent spelling can use more bytes than the ASCII prefix.
+	// Leave the suffix untouched, including arbitrary Unix filename bytes.
+	end := 0
+	for range UploadTempPrefix {
+		_, width := utf8.DecodeRuneInString(name[end:])
+		if width == 0 {
+			return false
+		}
+		end += width
+	}
+	return strings.EqualFold(name[:end], UploadTempPrefix)
 }
 
 const (
@@ -25,7 +44,42 @@ const (
 	PathACLDotfile   PathACLReason = "dotfile"
 	PathACLTemporary PathACLReason = "temporary"
 	PathACLHardlink  PathACLReason = "ambiguous hardlink"
+	PathACLSpelling  PathACLReason = "unverified filename"
 )
+
+// NeedsStoredSpelling identifies paths for which ordinary case folding of
+// a protected ASCII name may disagree with the filesystem's lookup.
+func NeedsStoredSpelling(name string) bool {
+	for i := range len(name) {
+		if name[i] >= utf8.RuneSelf {
+			return true
+		}
+	}
+	if strings.ContainsAny(name, "~ ") || strings.HasSuffix(name, ".") || strings.Contains(name, "./") {
+		for part := range strings.SplitSeq(name, "/") {
+			if part != "." && part != ".." && (strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ")) {
+				return true
+			}
+			base, ext, _ := strings.Cut(part, ".")
+			tilde := strings.LastIndexByte(base, '~')
+			if len(base) <= 8 && len(ext) <= 3 && tilde >= 0 && tilde+1 < len(base) &&
+				strings.Trim(base[tilde+1:], "0123456789") == "" {
+				return true // Filesystem-generated DOS short-name spelling.
+			}
+		}
+	}
+	return false
+}
+
+// MatchesPolicyEntry detects a file whose stored name is also accessible
+// as .htaccess under its parent's filesystem comparison rules.
+func MatchesPolicyEntry(name string, info os.FileInfo, lstat func(string) (os.FileInfo, error)) (bool, error) {
+	policy, err := lstat(filepath.Join(filepath.Dir(name), ".htaccess"))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return os.SameFile(info, policy), err
+}
 
 type PathACLContext struct {
 	Tree
@@ -35,6 +89,7 @@ type PathACLContext struct {
 	Sensitive     []SensitiveFile
 	FilterGlobs   []string
 	Hardlinks     *HardlinkDirectory
+	TargetInfo    os.FileInfo // Actual target identity when the caller has already opened or inspected it.
 	Spellings     *SpellingChecks
 }
 
@@ -44,7 +99,11 @@ func EvaluatePathACL(ctx PathACLContext) PathACLReason {
 }
 
 func EvaluateResolvedPathACL(ctx PathACLContext, resolvedRel string, aliases []string) PathACLReason {
-	if len(ctx.FilterGlobs) != 0 {
+	if ctx.IsSensitiveFile(ctx.TargetInfo, ctx.Sensitive) {
+		return PathACLSensitive
+	}
+	withFilters := len(ctx.FilterGlobs) != 0
+	if withFilters || NeedsStoredSpelling(ctx.RelPath) || NeedsStoredSpelling(resolvedRel) || slices.ContainsFunc(aliases, NeedsStoredSpelling) {
 		checks := ctx.Spellings
 		if checks == nil {
 			checks = &SpellingChecks{}
@@ -53,9 +112,15 @@ func EvaluateResolvedPathACL(ctx PathACLContext, resolvedRel string, aliases []s
 		// symlink may differ from the name against which the glob was written.
 		// Resolve every existing component, including the parent of new uploads.
 		var verifiedAliases []string
-		_, verifiedRel, err := ctx.resolve(ctx.RelPath, &verifiedAliases, checks)
+		_, verifiedRel, err := ctx.resolve(ctx.RelPath, &verifiedAliases, checks, withFilters)
+		if errors.Is(err, errPolicyAlias) {
+			return PathACLHtaccess
+		}
 		if errors.Is(err, errUnverifiedSpelling) || (resolvedRel != "" &&
 			(err != nil || verifiedRel != resolvedRel || !slices.Equal(aliases, verifiedAliases))) {
+			if !withFilters {
+				return PathACLSpelling
+			}
 			return PathACLFiltered
 		}
 	}
@@ -95,8 +160,15 @@ type HardlinkDirectory struct {
 }
 
 func (ctx PathACLContext) checkHardlinkAliases(rel string) PathACLReason {
-	info, err := ctx.StatResolved(rel)
-	if err != nil || !info.Mode().IsRegular() {
+	info := ctx.TargetInfo
+	if info == nil {
+		var err error
+		info, err = ctx.StatResolved(rel)
+		if err != nil {
+			return PathACLAllowed
+		}
+	}
+	if !info.Mode().IsRegular() {
 		return PathACLAllowed
 	}
 	stat := info.Sys().(*syscall.Stat_t)
@@ -126,10 +198,22 @@ func (ctx PathACLContext) checkHardlinkAliases(rel string) PathACLReason {
 	ctx.Sensitive = nil
 	ctx.Name = ""
 	reason := PathACLAllowed
-	for _, name := range names {
-		ctx.RelPath = path.Join(parent, name)
-		if reason = evaluatePathName(ctx); reason != PathACLAllowed {
-			break
+	if slices.ContainsFunc(names, NeedsStoredSpelling) {
+		// The requested hardlink may have an ordinary ASCII name even if
+		// one of its siblings is the filesystem's effective policy entry.
+		matches, err := MatchesPolicyEntry(rel, info, ctx.LstatResolved)
+		if err != nil {
+			reason = PathACLHardlink
+		} else if matches {
+			reason = PathACLHtaccess
+		}
+	}
+	if reason == PathACLAllowed {
+		for _, name := range names {
+			ctx.RelPath = path.Join(parent, name)
+			if reason = evaluatePathName(ctx); reason != PathACLAllowed {
+				break
+			}
 		}
 	}
 	index.reasons[key] = reason

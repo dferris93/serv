@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/unix"
+
 	"serv/internal/logging"
 	"serv/internal/security"
 )
@@ -154,7 +156,12 @@ func (h *Handler) serveOneTimeDownload(rw *logging.ResponseWriter, r *http.Reque
 		return
 	}
 
-	delivery := &oneTimeResponse{ResponseWriter: rw, file: opened.file, expected: opened.info, dir: dir, name: name}
+	delivery := &oneTimeResponse{ResponseWriter: rw, file: opened.file, expected: opened.info, dir: dir, parentPath: filepath.Dir(opened.fullPath), name: name}
+	defer func() {
+		if delivery.held != nil {
+			delivery.held.close()
+		}
+	}()
 	serveFileContent(delivery, r, opened)
 	if delivery.err != nil {
 		h.Logger.Printf("One-time download %q unavailable: %v", key, delivery.err)
@@ -186,7 +193,7 @@ func (h *Handler) serveOneTimeDownload(rw *logging.ResponseWriter, r *http.Reque
 		commitCtx, cancel = context.WithDeadline(commitCtx, deadline)
 		defer cancel()
 	}
-	if err := h.consumeDownload(commitCtx, dir, name, opened, delivery.acceptedHash.Sum(nil)); err != nil {
+	if err := h.consumeDownload(r.WithContext(commitCtx), delivery.held, name, opened, delivery.acceptedHash.Sum(nil)); err != nil {
 		h.Logger.Printf("One-time download %q: %v", key, err)
 	}
 }
@@ -198,6 +205,8 @@ type oneTimeResponse struct {
 	file           *os.File
 	expected       os.FileInfo
 	dir            *os.Root
+	parentPath     string
+	held           *privateDir
 	name           string
 	transferring   bool
 	rangeRequested bool
@@ -242,6 +251,12 @@ func (w *oneTimeResponse) WriteHeader(status int) {
 			w.err = w.checkVersion()
 			release()
 		}
+		if w.err == nil {
+			w.err = checkDownloadRemoval(w.file, w.dir)
+		}
+		if w.err == nil {
+			w.held, w.err = prepareDownloadHold(w.dir, w.parentPath)
+		}
 		if w.err != nil {
 			w.Header().Del("Content-Encoding")
 			w.Header().Del("Last-Modified")
@@ -267,6 +282,28 @@ func (w *oneTimeResponse) WriteHeader(status int) {
 		w.transferring = true
 	}
 	w.ResponseWriter.WriteHeader(status)
+}
+
+// Reserve the holding directory and exercise no-replace rename on this
+// filesystem before offering the client a full, consumable response.
+func prepareDownloadHold(dir *os.Root, parentPath string) (*privateDir, error) {
+	held, err := newPrivateDir(dir, parentPath, "hold")
+	if err != nil {
+		return nil, err
+	}
+	if err := held.Root.Mkdir("check", 0700); err != nil {
+		held.close()
+		return nil, err
+	}
+	probe := "check"
+	if err = renameNoReplace(held.fd, probe, held.fd, "ready"); err == nil {
+		probe = "ready"
+	}
+	if err = errors.Join(err, unix.Unlinkat(int(held.fd.Fd()), probe, unix.AT_REMOVEDIR)); err != nil {
+		held.close()
+		return nil, err
+	}
+	return held, nil
 }
 
 func (w *oneTimeResponse) Write(p []byte) (int, error) {
@@ -312,7 +349,26 @@ func (h *Handler) downloadParentMatches(dir *os.Root, opened *openedPath) bool {
 	return err == nil && os.SameFile(expected, current)
 }
 
-func (h *Handler) consumeDownload(ctx context.Context, dir *os.Root, name string, opened *openedPath, deliveredDigest []byte) error {
+// The download may outlive the alias or credentials that authorized it.
+// Check that route again before removing the file and retiring its recovery copy.
+func (h *Handler) checkConsumptionPolicy(r *http.Request, opened *openedPath) error {
+	full, rel, aliases, err := h.resolveTransferPath(opened.requestedRel)
+	if err != nil || full != opened.fullPath {
+		return fmt.Errorf("retained file because the requested route changed")
+	}
+	if err := h.checkReadACLs(r.Context(), opened.requestedRel, rel, aliases, opened.info); err != nil {
+		return err
+	}
+	policy := security.RequestContext{Req: r, Tree: h.Tree, RelPath: opened.requestedRel, Username: h.Username, Password: h.Password}
+	if security.CheckResolvedAuth(&policy, rel) != nil {
+		return fmt.Errorf("retained file because download authorization changed")
+	}
+	return nil
+}
+
+func (h *Handler) consumeDownload(r *http.Request, held *privateDir, name string, opened *openedPath, deliveredDigest []byte) error {
+	ctx := r.Context()
+	dir := held.parent
 	if !h.downloadParentMatches(dir, opened) {
 		return fmt.Errorf("retained file because its parent directory moved")
 	}
@@ -338,25 +394,32 @@ func (h *Handler) consumeDownload(ctx context.Context, dir *os.Root, name string
 	if !bytes.Equal(actual, deliveredDigest) {
 		return fmt.Errorf("retained file with content changed during delivery")
 	}
+	if err := h.checkConsumptionPolicy(r, opened); err != nil {
+		return err
+	}
 	if !h.downloadParentMatches(dir, opened) || ctx.Err() != nil || !removalGuardIntact(opened.file) {
 		return fmt.Errorf("retained file because removal conditions changed")
 	}
-	held, err := holdEntry(dir, filepath.Dir(opened.fullPath), name)
-	if err != nil {
+	if err := held.hold(name); err != nil {
 		return err
 	}
-	defer held.close()
 	info, err = held.Root.Lstat(name)
 	if err != nil || !sameVersion(opened.info, info) || !removalGuardIntact(opened.file) {
-		return restoreEntry(held, name)
+		return errors.Join(fmt.Errorf("retaining file because its identity or lease changed during removal"), err, restoreEntry(held, name))
 	}
 	if err := errors.Join(held.fd.Sync(), held.public.Sync()); err != nil {
 		return errors.Join(err, restoreEntry(held, name))
 	}
-	if !h.downloadParentMatches(dir, opened) || ctx.Err() != nil || !removalGuardIntact(opened.file) {
-		return restoreEntry(held, name)
+	if err := h.checkConsumptionPolicy(r, opened); err != nil {
+		return errors.Join(err, restoreEntry(held, name))
 	}
-	return held.Root.Remove(name)
+	if !h.downloadParentMatches(dir, opened) || ctx.Err() != nil || !removalGuardIntact(opened.file) {
+		return errors.Join(fmt.Errorf("retaining file because removal conditions changed after the move"), ctx.Err(), restoreEntry(held, name))
+	}
+	if err := held.retireEntry(name, opened.info); err != nil {
+		return fmt.Errorf("could not confirm retirement of %q: %w", held.entryPath(name), err)
+	}
+	return nil
 }
 
 // The caller holds a read lease. Stop promptly when a writer requests it.

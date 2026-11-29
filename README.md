@@ -5,7 +5,7 @@ Compared to Caddy, `serv` is intentionally narrow: it focuses on lightweight sta
 
 ## Getting started
 
-Building requires Go 1.25 or newer. Build and run from the checkout with these commands.
+Building requires Go 1.27.4 or newer. Build and run from the checkout with these commands.
 
 ```sh
 git clone https://github.com/dferris93/serv.git
@@ -41,8 +41,8 @@ Run `./serv [options]` or `./serv -h` for help. Use `-dir` to select the serving
 | `-filter GLOB` | Hide matching entries and block matching routes and uploads. Repeat for additional patterns. |
 | `-header 'NAME: VALUE'` | Set a successful file or listing response header, including on HTTP 304. serv owns framing and file validators. Repeat for additional fields. |
 | `-redirect 'FROM:TO'` | Return HTTP 302 for an exact URL path after access checks. The destination may be a path or an absolute URL. Repeat for additional paths. |
-| `-upload` | Enable raw filename POSTs, multipart uploads and the upload form on directory listings. |
-| `-uploadmaxmb N` | Maximum incoming request size in MiB, including multipart overhead. Defaults to 100. Zero allows unlimited incoming bytes. Negative values select the default. |
+| `-upload` | Enable raw filename POSTs and the upload form on directory listings. |
+| `-uploadmaxmb N` | Maximum size per uploaded file in MiB. Defaults to 100. Zero allows unlimited incoming bytes. Negative values select the default. |
 | `-uploadoverwrite` | Allow ordinary uploads to replace existing regular files. Use with `-upload`. |
 | `-otd DIR` | Delete a file after one successful full GET. Repeat for additional directories. |
 | `-otu DIR` | Accept uploads, hide directory contents and block downloads in this directory. Repeat for additional directories. |
@@ -104,7 +104,7 @@ mkdir -p /path/to/served/once
 ```
 Publish completed files under `once` by closing them and renaming them into place. After a full GET, serv flushes the response to the transport. A flush error or a request already canceled at that point leaves the file available. Once the flush succeeds with the request still active, serv finishes local verification and removal even if the client closes the connection. If the source changes during delivery, serv can abort the response after headers have been sent and retains the file. HEAD, conditional 304, and range 206 responses leave it in place. serv sends `Cache-Control: no-store` and declines recognized browser prefetches. A successful flush cannot confirm that the client saved its copy.
 
-One-time consumption requires a Linux read lease. The service account normally owns the file, and the filesystem must support leases. A full GET returns HTTP 503 when serv cannot take the lease. After flushing, serv rereads the file under a lease and compares its SHA-256 digest with the bytes it wrote to the response. If the contents differ or the parent directory moves during delivery, serv retains the file. If a process stops during final removal, look for the original basename inside a private `.serv-upload-hold-*` directory next to the public name.
+One-time consumption requires a Linux read lease. The service account normally owns the file, and the filesystem must support leases. Before sending a full GET, serv must also be able to prepare a private recovery directory next to the file. A full GET returns HTTP 503 if serv cannot prepare recovery or detects that removal is unavailable, for example because the file is immutable or is a mount point. After flushing, serv rereads the file under a lease and compares its SHA-256 digest with the bytes it wrote to the response. Before removal, serv rechecks that the requested URL still leads to the delivered file and that the request still has access. A content change, moved directory, retargeted alias or revoked credential leaves the file available to an authorized request. If a process stops during final removal, look for the original basename inside a private `.serv-upload-hold-*` directory next to the public name.
 
 * Accept uploads without allowing downloads
 ```
@@ -113,7 +113,7 @@ mkdir -p /path/to/served/drop
 ```
 Directories configured with `-otu` show the upload UI, hide all entries, block direct file downloads, and store uploads as `name_<sha256>.ext` (or `name_<sha256>` when there is no extension). A submission with the same bytes as an eligible existing file is rejected.
 
-Duplicate checks compare the submitted bytes against eligible, same-size files in the drop directory. Protected files and subtrees the submitter cannot access are excluded. If a previous comparison found a differing byte, serv checks that byte again to avoid a full comparison. Across a request, full comparisons have a budget of 4 MiB or the size of the largest submitted file, whichever is greater, plus one byte per candidate checked at a remembered offset. If more work is needed or another scan is running, serv returns `Retry-After: 1`. A single-file upload gets HTTP 503 and can be retried. For a partially successful batch (HTTP 207), retry only the files marked for retry.
+Duplicate checks compare the submitted bytes against eligible, same-size files in the drop directory. Protected files and subtrees the submitter cannot access are excluded. If a previous comparison found a differing byte, serv checks that byte again to avoid a full comparison. Across a request, full comparisons have a budget of 4 MiB or the size of the submitted file, whichever is greater, plus one byte per candidate checked at a remembered offset. If more work is needed or another scan is running, serv returns HTTP 503 with `Retry-After: 1`. Retry that file after the indicated delay.
 
 One-time transfers use filesystem locks so separate serv processes sharing a directory can coordinate. The filesystem must support advisory locking on the download file or upload directory.
 
@@ -172,13 +172,7 @@ mkdir -p public/uploads
 curl -X POST --data-binary @./example.txt http://127.0.0.1:8889/uploads/example.txt
 ```
 
-* Upload multiple files in one request to an existing directory. Both `file` and `files` are accepted multipart field names.
-
-```sh
-curl -F 'files=@./example.txt' -F 'files=@./image.png' http://127.0.0.1:8889/uploads/
-```
-
-File upload results contain `uploaded` and `failed` counts and a `files` array with each filename and status. HTTP 201 means every file was stored. HTTP 207 means some files succeeded. Inspect each result before retrying a batch. A rejected request can return a plain HTTP error.
+HTTP 201 confirms the file was stored. The JSON response contains the `uploaded` and `failed` counts and a single entry in `files`. A rejected request can return a plain HTTP error.
 
 ## Serving and access rules
 
@@ -195,7 +189,7 @@ File upload results contain `uploaded` and `failed` counts and a `files` array w
 * Directory URLs redirect to the trailing-slash form and serve an accessible `index.html` when present. Otherwise, they show a filtered listing with directories first. Write-only drops show the upload form.
 * `-filter` patterns also block direct access by URL (404).
 * Filters match literal spaces and Go glob escapes. For compatibility, serv also checks the pattern with surrounding whitespace removed and backslashes treated as directory separators.
-* Invalid filter patterns, empty IP allowlists, explicitly empty `-ip`, `-dir` or one-time directory options, and unexpected positional arguments stop startup.
+* Malformed redirect rules, invalid filter patterns, empty IP allowlists, explicitly empty `-ip`, `-dir` or one-time directory options, and unexpected positional arguments stop startup.
 * With `-filter`, spell existing names as they appear in the directory listing. serv verifies those names even on filesystems that accept alternate capitalization or Unicode spellings.
 * Filtering a directory also blocks its descendants.
 
@@ -204,27 +198,26 @@ File upload results contain `uploaded` and `failed` counts and a `files` array w
 * Enable ordinary uploads with `-upload`.
 * `-otu` enables uploads only for the configured write-only directories, even when `-upload` is not set.
 * Uploads respect ACLs and security rules, including auth/IP restrictions, `-filter` patterns, dotfile policy, and sensitive file protections.
-* A URL ending in `/` or `/.` requires an existing directory. Multipart filenames and one-time directory options preserve leading and trailing spaces. Configured filesystem paths follow symlinks before resolving a subsequent `..`.
-* Upload requests can target a directory with multipart form data, or a specific file path via `POST /path/to/<filename>`.
-* For an ordinary filename POST, send `If-None-Match: *` to create only if absent. With `-uploadoverwrite`, send the ETag from a previous GET or HEAD in `If-Match` to replace only those exact bytes. A failed precondition returns HTTP 412. `If-Unmodified-Since` has one-second precision. Directory POSTs and write-only drop uploads reject write preconditions. A `Content-Range` on the request or a multipart part returns HTTP 400 before publication.
-* A regular multipart upload with repeated destination names is rejected before any file in the batch is published. Separate one-time uploads with different contents can share an original filename because their stored names include the content hash.
-* With `-uploadoverwrite`, the browser submits a multi-file selection as one multipart request so serv can check destination versions before publishing. The upload size limit applies to the whole selection, including the multipart headers.
+* A URL ending in `/` or `/.` requires an existing directory. Filename URLs can include leading or trailing spaces encoded as `%20`. One-time directory options preserve leading and trailing spaces. Configured filesystem paths follow symlinks before resolving a subsequent `..`.
+* Send one file per request as the raw body of `POST /path/to/<filename>`. A raw POST to a directory returns HTTP 400. Multipart uploads, including `curl -F`, return HTTP 415.
+* For an ordinary filename POST, send `If-None-Match: *` to create only if absent. With `-uploadoverwrite`, send the ETag from a previous GET or HEAD in `If-Match` to replace only those exact bytes. A failed precondition returns HTTP 412. Send at most one `If-Unmodified-Since` date. It has one-second precision. Repeated dates return HTTP 400. Write-only drop uploads reject write preconditions. A `Content-Range` on the request returns HTTP 400 before publication.
+* Drop files onto the directory listing or choose them from disk. The browser requires JavaScript and uploads each file separately. The progress bar shows how much of the current file serv has received. The browser reports success after serv confirms storage. If confirmation is lost, it marks the upload unconfirmed. Check the destination or ask the operator to check the access log before retrying. Behind a reverse proxy, incremental progress requires the proxy to stream the request body and send progress checks to the same serv process. When ordinary overwrites are enabled, choose or drop one file at a time.
 * Same-origin browser uploads and command-line uploads work as usual. Browser POSTs identified as cross-origin return HTTP 403 before serv reads the upload body.
-* Send raw file bytes or multipart form data. Unsupported HTTP content encodings and MIME transfer encodings return HTTP 415 before publication. Multipart file parts also accept quoted-printable. Ambiguous content types or malformed multipart field headers return HTTP 400 before publication. The browser uploader stops on redirects.
+* Unsupported HTTP content encodings and MIME transfer encodings return HTTP 415. Ambiguous or malformed content types return HTTP 400. The browser uploader stops on redirects.
 * A regular upload directory publishes HTML and JavaScript under the site's origin. Give upload access there to trusted publishers. Use `-otu` for people who should only submit files.
 * `-otu` directories store uploads with a SHA-256 suffix and reject duplicate file content, even when `-uploadoverwrite` is set.
 * `.htaccess` uploads are always blocked.
-* Overwrites accept existing regular files and preserve their owner, group, and ordinary permission bits. Linux also preserves the POSIX access ACL. Treat the replacement as a new file for other extended attributes and special permission bits. A successful upload response follows a sync of the file and its parent directory.
+* Overwrites accept existing regular files and preserve their owner, group, and ordinary permission bits. Linux also preserves the POSIX access ACL. Treat the replacement as a new file for other extended attributes and special permission bits. Before retiring the recovery entry, serv verifies the public filename and its parent directory again after syncing them.
 * Replacing an existing file requires the same Linux read-lease support as one-time consumption. If a local process has the destination open for writing, close it before retrying the upload. Creating a new file does not require a lease.
-* Before an overwrite, serv hashes the existing file when it learns the name, then verifies those bytes again before publishing. Across one request, the total size of existing files to verify is limited to `-uploadmaxmb` (100 MiB by default). With `-uploadmaxmb 0`, incoming data is unlimited and the existing-file verification limit is 100 MiB. Exceeding the limit returns HTTP 413 before publication. To replace a larger existing file, set an explicit limit that covers it.
-* If an overwrite reports that publication could not be confirmed, check the access log before retrying. When serv preserves a displaced file for recovery, the log identifies its private staging or holding directory.
-* The configured access log and file-based credential sources receive the same path and inode protection as TLS files. serv rejects an access log that shares an inode with a configured TLS or credential file and suppresses diagnostics directed into such a file. Use a dedicated, single-link file for the log.
+* Before an overwrite, serv hashes the existing file when it learns the name, then verifies those bytes again before publishing. The size of the existing file to verify is limited to `-uploadmaxmb` (100 MiB by default). With `-uploadmaxmb 0`, incoming data is unlimited and the existing-file verification limit is 100 MiB. Exceeding the limit returns HTTP 413 before publication. To replace a larger existing file, set an explicit limit that covers it.
+* If an upload reports that publication could not be confirmed, check the destination and the access log before retrying. The log identifies the private staging or holding path when serv retains a recovery copy.
+* The configured access log and file-based credential sources receive the same path and inode protection as TLS files. serv rejects an access log that shares an inode with a configured TLS or credential file and suppresses diagnostics directed into such a file. Use a dedicated, single-link file outside upload staging and recovery directories for the log. When a service manager opens a regular log file without truncating it and passes it as stdout or stderr, serv appends its records.
 * Uploads become visible only after the entire file has been written. Names beginning with `.serv-upload-` are reserved for temporary uploads and are never served, even with `-allowdotfiles`.
 
 ## Downloads and caching
 
-* GET and HEAD return a strong SHA-256 ETag for files up to 1 MiB. A matching `If-Range` ETag permits resuming a download. A stale tag, a date, or a conditional range for a larger file requests a full response. Files larger than 1 MiB stream with metadata checks. Publish large files by renaming a completed file into place so active readers keep a stable version.
-* Use a single `Range` header with at most 200 byte ranges. For a one-time file, a range probe that would otherwise be ignored returns HTTP 416 and leaves the file available. A stale `If-Range` still requests a full download.
+* GET and HEAD return a strong SHA-256 ETag for files up to 1 MiB. A matching `If-Range` ETag permits resuming a download. For a valid byte range, a stale strong tag or an HTTP date requests a full response. Larger files have no strong ETag. Files larger than 1 MiB stream with metadata checks. Publish large files by renaming a completed file into place so active readers keep a stable version.
+* Use a single `Range` header with at most 200 byte ranges. For a one-time file, a range probe that would otherwise be ignored returns HTTP 416 and leaves the file available. A repeated, weak or malformed `If-Range` with a range request also returns HTTP 416, unless a precondition such as a matching `If-None-Match` already selects a response. `If-Match` and `If-None-Match` lists can span multiple header lines.
 * Public reads default to `Cache-Control: no-cache`. Authenticated, IP-restricted, one-time and error responses use `no-store`. Custom success headers cannot override the response framing or file validators.
 
 ## Access logs

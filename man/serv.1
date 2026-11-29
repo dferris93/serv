@@ -16,8 +16,8 @@ are never listed or downloadable, even if they live in the served tree or are
 symlinked into it.
 .PP
 GET and HEAD supply a strong SHA-256 ETag for files up to 1 MiB. A matching
-ETag in If-Range permits resuming. Dates, stale tags and conditional ranges
-on larger files yield a full response. Larger files stream with metadata
+ETag in If-Range permits resuming. For a valid byte range, HTTP dates and
+stale strong tags select a full response. Larger files stream with metadata
 checks. Publish them by renaming a completed file into place.
 Public reads default to Cache-Control: no-cache. Access-controlled responses,
 one-time transfers and errors use no-store.
@@ -32,9 +32,11 @@ is an error.
 .TP
 .BR \-log " " \fIPATH\fR
 Log file path. Empty writes to stdout.
-Use a dedicated file. A regular log destination must have a single link and
+Use a dedicated file outside upload staging and recovery directories.
+A regular log destination must have a single link and
 must be distinct from TLS files and credential files.
-Diagnostics directed into a protected input are suppressed.
+Diagnostics directed into a protected input are suppressed. When stdout or stderr
+is an existing regular file, serv appends records to it.
 .TP
 .BR \-dir " " \fIPATH\fR
 Directory to serve. Default is the current working directory. An explicitly
@@ -89,7 +91,9 @@ allowlist is an error.
 HTTP headers to include in the response. Can specify multiple.
 .TP
 .BR \-redirect " " \fIFROM:TO\fR
-Redirects to add. Can specify multiple.
+Redirect this exact URL path to a destination. The source must start with a slash.
+Invalid destinations, missing separators and control characters stop startup.
+Can specify multiple.
 .TP
 .BR \-filter " " \fIGLOB\fR
 Glob patterns to hide from directory listings and block direct access.
@@ -102,24 +106,25 @@ Existing components of a filtered route must use their stored spelling,
 including on filesystems that accept alternate case or Unicode forms.
 .TP
 .BR \-upload
-Enable browser uploads (optional).
+Enable raw file uploads. POST the file bytes to a URL ending in the filename.
+A raw POST to a directory returns HTTP 400. Multipart uploads return HTTP 415.
+The browser accepts files by drag-and-drop or file selection with JavaScript.
+The progress bar shows bytes received by serv. Success is reported after
+the server confirms storage. If confirmation was lost, check the destination
+or access log before retrying. The browser uploader stops on redirects.
 Browser POSTs identified as cross-origin return HTTP 403.
-Same-origin uploads and command-line uploads are supported.
-The browser uploader stops on redirects. Unsupported HTTP content encodings
-or MIME transfer encodings return HTTP 415 before publication. Multipart
-file parts also accept quoted-printable. Ambiguous content types or malformed
-multipart field headers return HTTP 400 before publication.
+Unsupported content or transfer encodings return HTTP 415.
+Ambiguous or malformed content types return HTTP 400.
 Ordinary filename POSTs support If-None-Match: * for create-only uploads.
 With overwriting enabled, If-Match with an ETag from GET or HEAD requires
-matching file contents. If-Unmodified-Since has one-second precision. An
-unsatisfied precondition returns HTTP 412. Directory and one-time uploads
-reject write preconditions. Content-Range on a request or multipart part
-returns HTTP 400 before any files are published.
+matching file contents. If-Unmodified-Since has one-second precision. Repeated
+If-Unmodified-Since fields return HTTP 400. An unsatisfied precondition returns HTTP 412. One-time uploads reject
+write preconditions. Content-Range on a request returns HTTP 400.
 .TP
 .BR \-uploadmaxmb " " \fIN\fR
-Maximum upload request size in MB (optional). Default is 100.
-Set to 0 for unlimited request size. For overwrites, the total size of the
-existing files verified in a request is limited to this many MiB, or
+Maximum size per uploaded file in MiB (optional). Default is 100.
+Set to 0 for unlimited request size. For overwrites, the size of the
+existing file is limited to this many MiB, or
 100 MiB when set to 0. Exceeding the verification limit returns HTTP 413.
 .TP
 .BR \-uploadoverwrite
@@ -129,10 +134,8 @@ Replacing an existing file requires a Linux read lease on that file.
 The existing file is hashed when its name is received and verified again
 before publication.
 An active writer or unavailable lease prevents replacement.
-Repeated destination names in an ordinary multipart upload reject the
-entire batch.
-With this option the browser submits ordinary multi-file selections as a single
-request, so the request size limit applies to the whole selection.
+With this option the browser accepts one file per selection or drop for
+ordinary uploads. Write-only drops can accept several files in succession.
 A URL ending in / or /. requires an existing directory.
 .TP
 .BR \-trustproxyheaders
@@ -149,16 +152,22 @@ flush on an active request, local verification continues if the client
 closes its connection.
 Before removing the file, serv checks that its parent directory is still
 in place and rereads its contents under a Linux read lease to verify the
-SHA-256 digest of the bytes written to the response.
+SHA-256 digest of the bytes written to the response. It rechecks that the
+requested URL still resolves to the delivered file and that the request
+credentials still authorize access.
 HEAD, conditional 304, and range 206 responses leave the file available.
 Use one Range header with at most 200 byte ranges. A range probe that
-would be ignored returns HTTP 416 and retains the file. A stale If-Range
-validator requests a full response.
+would be ignored returns HTTP 416 and retains the file. Repeated, weak or
+malformed If-Range values on a range request also return HTTP 416 when
+the other preconditions permit a response body. A stale strong If-Range
+validator with a valid byte range requests a full response.
 Recognized browser prefetches are refused. One-time responses use
 Cache-Control: no-store. A change to the source during a full response can
 abort that response after headers have been sent.
-One-time consumption requires Linux read leases on these files. An unavailable
-lease returns HTTP 503 before delivery. Interrupted cleanup can leave the file
+One-time consumption requires Linux read leases and permission to prepare a
+private recovery directory next to the file. When preparation fails or the
+filesystem reports a restriction such as an immutable file or a mount boundary,
+serv returns HTTP 503 before sending file contents. Interrupted cleanup can leave the file
 under its original basename in an adjacent .serv-upload-hold-* directory.
 .TP
 .BR \-otu " " \fIPATH\fR
@@ -169,12 +178,11 @@ store uploads as name_sha256.ext, reject duplicate SHA-256 content,
 and return 404 for direct file downloads.
 Duplicate checks compare bytes of eligible, same-size files. They skip
 protected files and subtrees the submitting user cannot access.
-Full comparisons have a budget of 4 MiB or the largest submitted file,
+Full comparisons have a budget of 4 MiB or the size of the submitted file,
 whichever is greater. Each candidate with a previously observed differing
 byte can require one additional byte read. If the check needs more work or
 another check is active, retry after the delay in the Retry-After header.
-A single-file upload returns HTTP 503 in this case. For a partially successful
-batch (HTTP 207), retry only the files marked for retry.
+The upload returns HTTP 503 in this case.
 .SH HTACCESS
 If a .htaccess file exists in a directory (or any parent up to the served root),
 its username/password override the CLI \-username/\-password for that subtree.

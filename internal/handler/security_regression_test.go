@@ -183,11 +183,11 @@ func TestReviewPercentFilenameRoundTrip(t *testing.T) {
 			h := newTestHandler(t, root)
 			h.UploadEnabled = true
 			rr := httptest.NewRecorder()
-			h.ServeHTTP(rr, newUploadRequest(t, "/", []uploadFixture{{Name: name, Content: "content"}}))
+			encoded := strings.ReplaceAll(name, "%", "%25")
+			h.ServeHTTP(rr, newRawUploadRequest("/"+encoded, "content"))
 			if rr.Code != 201 {
 				t.Fatalf("upload control failed: %d %s", rr.Code, rr.Body.String())
 			}
-			encoded := strings.ReplaceAll(name, "%", "%25")
 			if rr := reviewGet(h, "/"+encoded); rr.Code != 200 {
 				t.Fatalf("server-created filename %q cannot be fetched through its escaped URL: %d", name, rr.Code)
 			}

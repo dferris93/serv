@@ -1,17 +1,13 @@
 package handler
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
-	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,184 +15,6 @@ import (
 	"testing"
 	"time"
 )
-
-func TestMultipartDuplicateNamePreservesEntireBatch(t *testing.T) {
-	files := []uploadFixture{{"earlier", "first part"}, {"report", "draft"}, {"report", "final"}}
-	for _, overwrite := range []bool{false, true} {
-		for _, existing := range []bool{false, true} {
-			t.Run(fmt.Sprintf("overwrite=%t/existing=%t", overwrite, existing), func(t *testing.T) {
-				root := t.TempDir()
-				report := filepath.Join(root, "report")
-				if existing {
-					reviewWrite(t, report, "original")
-				}
-				h := newTestHandler(t, root)
-				h.UploadEnabled, h.UploadOverwrite = true, overwrite
-				response := httptest.NewRecorder()
-				h.ServeHTTP(response, newUploadRequest(t, "/", files))
-				if response.Code != http.StatusBadRequest {
-					t.Fatalf("ambiguous batch returned %d: %s", response.Code, response.Body)
-				}
-				if _, err := os.Lstat(filepath.Join(root, "earlier")); !os.IsNotExist(err) {
-					t.Fatalf("first part published: stat error %v", err)
-				}
-				if existing {
-					requireContent(t, report, "original")
-				} else if _, err := os.Lstat(report); !os.IsNotExist(err) {
-					t.Fatalf("ambiguous name published: stat error %v", err)
-				}
-			})
-		}
-	}
-
-	t.Run("one-time uploads resolve to different names", func(t *testing.T) {
-		root := t.TempDir()
-		h := newTestHandler(t, root)
-		h.OneTimeUploadDirs = []string{root}
-		response := httptest.NewRecorder()
-		h.ServeHTTP(response, newUploadRequest(t, "/", files[1:]))
-		if response.Code != http.StatusCreated || parseUploadResponse(t, response).Uploaded != 2 {
-			t.Fatalf("one-time batch returned %d: %s", response.Code, response.Body)
-		}
-		for _, file := range files[1:] {
-			requireContent(t, filepath.Join(root, oneTimeUploadFilename(file.Name, sha256Hex(file.Content))), file.Content)
-		}
-	})
-}
-
-func TestMultipartAcceptsBothFileFieldNamesInOrder(t *testing.T) {
-	for _, urlPath := range []string{"/", "/single"} {
-		t.Run(urlPath, func(t *testing.T) {
-			root := t.TempDir()
-			h := newTestHandler(t, root)
-			h.UploadEnabled = true
-			var wire bytes.Buffer
-			form := multipart.NewWriter(&wire)
-			fields := []string{"file", "files"}
-			for _, field := range fields {
-				part, err := form.CreateFormFile(field, field+".txt")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := io.WriteString(part, field); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := form.Close(); err != nil {
-				t.Fatal(err)
-			}
-			req := httptest.NewRequest(http.MethodPost, urlPath, &wire)
-			req.Header.Set("Content-Type", form.FormDataContentType())
-			out := httptest.NewRecorder()
-			h.ServeHTTP(out, req)
-			if urlPath != "/" {
-				if _, err := os.Stat(filepath.Join(root, "single")); out.Code != http.StatusBadRequest || !os.IsNotExist(err) {
-					t.Fatalf("ambiguous URL upload returned %d, stat error %v", out.Code, err)
-				}
-				return
-			}
-			res := parseUploadResponse(t, out)
-			if out.Code != http.StatusCreated || res.Uploaded != 2 || len(res.Files) != 2 {
-				t.Fatalf("incomplete multipart response: %d %+v", out.Code, res)
-			}
-			for i, field := range fields {
-				if res.Files[i].Name != field+".txt" {
-					t.Fatalf("part %d name %q", i, res.Files[i].Name)
-				}
-				requireContent(t, filepath.Join(root, field+".txt"), field)
-			}
-		})
-	}
-}
-
-func TestMultipartDestinationSpellingsFollowFilesystem(t *testing.T) {
-	for _, spellings := range [][2]string{{"Report", "report"}, {"café", "cafe\u0301"}} {
-		t.Run(spellings[0], func(t *testing.T) {
-			probe, site := t.TempDir(), t.TempDir()
-			reviewWrite(t, filepath.Join(probe, spellings[0]), "probe")
-			_, err := os.Stat(filepath.Join(probe, spellings[1]))
-			if err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			sameName := err == nil
-			t.Logf("filesystem resolves %q and %q to the same entry=%t", spellings[0], spellings[1], sameName)
-			h := newTestHandler(t, site)
-			h.UploadEnabled, h.UploadOverwrite = true, true
-			files := []uploadFixture{{spellings[0], "first"}, {spellings[1], "second"}}
-			response := httptest.NewRecorder()
-			h.ServeHTTP(response, newUploadRequest(t, "/", files))
-			if sameName {
-				if response.Code != http.StatusMultiStatus {
-					t.Fatalf("equivalent spellings returned %d", response.Code)
-				}
-				requireContent(t, filepath.Join(site, spellings[0]), "first")
-			} else {
-				if response.Code != http.StatusCreated {
-					t.Fatalf("distinct names returned %d", response.Code)
-				}
-				for _, f := range files {
-					requireContent(t, filepath.Join(site, f.Name), f.Content)
-				}
-			}
-		})
-	}
-}
-
-func TestMultipartKeepsDestinationChangedDuringUpload(t *testing.T) {
-	for _, urlNamesFile := range []bool{false, true} {
-		for _, existing := range []bool{false, true} {
-			t.Run(fmt.Sprintf("urlNamesFile=%t/existing=%t", urlNamesFile, existing), func(t *testing.T) {
-				root := t.TempDir()
-				name := filepath.Join(root, "report")
-				if existing {
-					reviewWrite(t, name, "old")
-				}
-				h := newTestHandler(t, root)
-				h.UploadEnabled, h.UploadOverwrite = true, true
-				urlPath, formName := "/", "report"
-				if urlNamesFile {
-					urlPath, formName = "/report", "submitted-name"
-				}
-				reader, writer := io.Pipe()
-				defer writer.Close()
-				form := multipart.NewWriter(writer)
-				request := httptest.NewRequest(http.MethodPost, urlPath, reader)
-				request.Header.Set("Content-Type", form.FormDataContentType())
-				result := make(chan int, 1)
-				go func() {
-					response := httptest.NewRecorder()
-					h.ServeHTTP(response, request)
-					reader.Close()
-					result <- response.Code
-				}()
-				part, err := form.CreateFormFile("files", formName)
-				if err != nil {
-					t.Fatal(err)
-				}
-				// A write larger than the multipart reader's buffer completes only
-				// after the handler has consumed part of this file.
-				if _, err := io.WriteString(part, strings.Repeat("x", 64<<10)); err != nil {
-					t.Fatal(err)
-				}
-				local := filepath.Join(root, "local-publication")
-				reviewWrite(t, local, "concurrent local version")
-				if err := os.Rename(local, name); err != nil {
-					t.Fatal(err)
-				}
-				if err := form.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if err := writer.Close(); err != nil {
-					t.Fatal(err)
-				}
-				if got := <-result; got < 400 {
-					t.Fatalf("changed destination returned %d", got)
-				}
-				requireContent(t, name, "concurrent local version")
-			})
-		}
-	}
-}
 
 type duringRead func()
 
@@ -260,7 +78,7 @@ func TestMovedUploadSubdirectoryPreservesBothVersions(t *testing.T) {
 }
 
 func TestCanceledUploadPreservesDestination(t *testing.T) {
-	for _, kind := range []string{"already canceled", "raw EOF", "multipart boundary"} {
+	for _, kind := range []string{"already canceled", "raw EOF"} {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
 			reviewWrite(t, filepath.Join(root, "report"), "original")
@@ -276,14 +94,7 @@ func TestCanceledUploadPreservesDestination(t *testing.T) {
 			case "raw EOF":
 				body := io.MultiReader(strings.NewReader("replacement"), duringRead(cancel))
 				req = httptest.NewRequest(http.MethodPost, "/report", body)
-			case "multipart boundary":
-				req = newUploadRequest(t, "/", []uploadFixture{{"new", "new bytes"}, {"report", "replacement"}})
-				body, err := io.ReadAll(req.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				split := len(body) - 4
-				req.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body[:split]), duringRead(cancel), bytes.NewReader(body[split:])))
+
 			}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, req.WithContext(ctx))
@@ -296,41 +107,6 @@ func TestCanceledUploadPreservesDestination(t *testing.T) {
 				t.Fatalf("directory after cancellation: %v (%v)", entries, err)
 			}
 		})
-	}
-}
-
-func TestMultipartCleanupPreservesReplacementDirectory(t *testing.T) {
-	root, temp := t.TempDir(), t.TempDir()
-	t.Setenv("TMPDIR", temp)
-	h := newTestHandler(t, root)
-	h.UploadEnabled = true
-	form := newUploadRequest(t, "/", []uploadFixture{{"report", "original form bytes"}})
-	wire, err := io.ReadAll(form.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Pause just before the closing boundary, while the form is still staged.
-	var marker string
-	form.Body = io.NopCloser(io.MultiReader(bytes.NewReader(wire[:len(wire)-4]), duringRead(func() {
-		names, err := filepath.Glob(filepath.Join(temp, ".serv-upload-form-*"))
-		if err != nil || len(names) != 1 {
-			t.Fatalf("expected one form spool, got %v (%v)", names, err)
-		}
-		stage := names[0]
-		if err := os.Rename(stage, filepath.Join(temp, "moved")); err != nil {
-			t.Fatal(err)
-		}
-		marker = filepath.Join(stage, "unrelated")
-		reviewWrite(t, marker, "keep")
-	}), bytes.NewReader(wire[len(wire)-4:])))
-	response := httptest.NewRecorder()
-	h.ServeHTTP(response, form)
-	requireContent(t, marker, "keep")
-	path := filepath.Join(root, "report")
-	if response.Code == http.StatusCreated {
-		requireContent(t, path, "original form bytes")
-	} else if _, err := os.Lstat(path); response.Code < 400 || !os.IsNotExist(err) {
-		t.Fatalf("ambiguous publication: status %d stat error %v", response.Code, err)
 	}
 }
 
@@ -443,286 +219,123 @@ func TestDownloadsAbortIfFileChangesMidResponse(t *testing.T) {
 }
 
 func TestPartialUploadsLeaveFilesIntact(t *testing.T) {
-	for _, kind := range []string{"raw", "multipart request", "multipart part"} {
-		t.Run(kind, func(t *testing.T) {
+	root := t.TempDir()
+	reviewWrite(t, filepath.Join(root, "report"), "original")
+	h := newTestHandler(t, root)
+	h.UploadEnabled, h.UploadOverwrite = true, true
+	r := newRawUploadRequest("/report", "part")
+	r.Header.Set("Content-Range", "bytes 2-5/8")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("partial upload returned HTTP %d: %s", w.Code, w.Body)
+	}
+	requireContent(t, filepath.Join(root, "report"), "original")
+}
+
+func TestUploadRepresentationHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		values []string
+		status int
+	}{
+		{"Content-Encoding", []string{"identity"}, 201},
+		{"Content-Transfer-Encoding", []string{"binary"}, 201},
+		{"Content-Encoding", []string{"gzip"}, 415},
+		{"Content-Transfer-Encoding", []string{"base64"}, 415},
+		{"Content-Transfer-Encoding", []string{"quoted-printable"}, 415},
+		{"Content-Type", []string{"text/plain", "application/octet-stream"}, 400},
+		{"Content-Type", []string{"text/plain; charset="}, 400},
+	} {
+		t.Run(fmt.Sprintf("%s=%v", tc.header, tc.values), func(t *testing.T) {
 			root := t.TempDir()
-			reviewWrite(t, filepath.Join(root, "report"), "original")
 			h := newTestHandler(t, root)
 			h.UploadEnabled, h.UploadOverwrite = true, true
-			r := newRawUploadRequest("/report", "part")
-			switch kind {
-			case "multipart request":
-				r = newUploadRequest(t, "/", []uploadFixture{{"new", "first"}, {"report", "part"}})
-			case "multipart part":
-				var body bytes.Buffer
-				form := multipart.NewWriter(&body)
-				part, err := form.CreateFormFile("file", "new")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := io.WriteString(part, "first"); err != nil {
-					t.Fatal(err)
-				}
-				part, err = form.CreatePart(textproto.MIMEHeader{
-					"Content-Disposition": {`form-data; name="file"; filename="report"`},
-					"Content-Range":       {"bytes 2-5/8"},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := io.WriteString(part, "part"); err != nil {
-					t.Fatal(err)
-				}
-				if err := form.Close(); err != nil {
-					t.Fatal(err)
-				}
-				r = httptest.NewRequest(http.MethodPost, "/", &body)
-				r.Header.Set("Content-Type", form.FormDataContentType())
+			name := filepath.Join(root, "report")
+			if tc.status != 201 {
+				reviewWrite(t, name, "original")
 			}
-			if kind != "multipart part" {
-				r.Header.Set("Content-Range", "bytes 2-5/8")
-			}
+			r := newRawUploadRequest("/report", "raw bytes")
+			r.Header[tc.header] = tc.values
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, r)
-			if w.Code != http.StatusBadRequest {
-				t.Fatalf("partial upload returned HTTP %d: %s", w.Code, w.Body)
+			if w.Code != tc.status {
+				t.Fatalf("upload returned HTTP %d: %s", w.Code, w.Body)
 			}
-			requireContent(t, filepath.Join(root, "report"), "original")
-			if _, err := os.Lstat(filepath.Join(root, "new")); !os.IsNotExist(err) {
-				t.Fatalf("earlier part was published: %v", err)
-			}
-		})
-	}
-}
-
-func TestUploadRepresentationEncodings(t *testing.T) {
-	var compressed bytes.Buffer
-	gz := gzip.NewWriter(&compressed)
-	if _, err := io.WriteString(gz, "data"); err != nil {
-		t.Fatal(err)
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name, header, encoding, wire, decoded string
-		raw, accepted                         bool
-	}{
-		{"raw identity", "Content-Encoding", "identity", "\x00\xffdata", "\x00\xffdata", true, true},
-		{"raw gzip", "Content-Encoding", "gzip", compressed.String(), "", true, false},
-		{"part gzip", "Content-Encoding", "gzip", compressed.String(), "", false, false},
-		{"part base64", "Content-Transfer-Encoding", "base64", "ZGF0YQ==", "", false, false},
-		{"part unknown", "Content-Transfer-Encoding", "example", "data", "", false, false},
-		{"part binary", "Content-Transfer-Encoding", "binary", "\x00\xffdata", "\x00\xffdata", false, true},
-		{"part 7bit", "Content-Transfer-Encoding", "7bit", "data", "data", false, true},
-		{"part 8bit", "Content-Transfer-Encoding", "8bit", "café", "café", false, true},
-		{"part quoted printable", "Content-Transfer-Encoding", "quoted-printable", "key=3Dvalue", "key=value", false, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			h := newTestHandler(t, root)
-			h.UploadEnabled, h.UploadOverwrite = true, true
-			path := filepath.Join(root, "report")
-			// Valid encodings should work for ordinary creation on every
-			// supported platform. Rejections must also preserve an old file.
-			if !tc.accepted {
-				reviewWrite(t, path, "original")
-			}
-			req := newRawUploadRequest("/report", tc.wire)
-			if tc.raw {
-				req.Header.Set(tc.header, tc.encoding)
+			if tc.status == 201 {
+				requireContent(t, name, "raw bytes")
 			} else {
-				var body bytes.Buffer
-				form := multipart.NewWriter(&body)
-				first, err := form.CreateFormFile("files", "earlier")
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := io.WriteString(first, "first"); err != nil {
-					t.Fatal(err)
-				}
-				part, err := form.CreatePart(textproto.MIMEHeader{
-					"Content-Disposition": {`form-data; name="files"; filename="report"`},
-					tc.header:             {tc.encoding},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if _, err := io.WriteString(part, tc.wire); err != nil {
-					t.Fatal(err)
-				}
-				if err := form.Close(); err != nil {
-					t.Fatal(err)
-				}
-				req = httptest.NewRequest(http.MethodPost, "/", &body)
-				req.Header.Set("Content-Type", form.FormDataContentType())
+				requireContent(t, name, "original")
 			}
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, req)
-			if tc.accepted {
-				if w.Code != http.StatusCreated {
-					t.Fatalf("upload returned %d: %s", w.Code, w.Body)
-				}
-				requireContent(t, path, tc.decoded)
-			} else {
-				if w.Code != http.StatusUnsupportedMediaType {
-					t.Fatalf("upload returned %d: %s", w.Code, w.Body)
-				}
-				requireContent(t, path, "original")
-				if _, err := os.Stat(filepath.Join(root, "earlier")); !os.IsNotExist(err) {
-					t.Fatalf("earlier part after rejection: %v", err)
-				}
-			}
-		})
-	}
-}
-
-func TestUploadRejectsAmbiguousMIMEHeaders(t *testing.T) {
-	for _, kind := range []string{
-		"request repeated type", "request malformed type", "part repeated type", "part malformed type",
-		"part repeated disposition", "part malformed disposition", "part missing disposition", "valid extra field",
-	} {
-		t.Run(kind, func(t *testing.T) {
-			root := t.TempDir()
-			h := newTestHandler(t, root)
-			h.UploadEnabled, h.UploadOverwrite = true, true
-			dest := filepath.Join(root, "report")
-			reviewWrite(t, dest, "original")
-			var buf bytes.Buffer
-			form := multipart.NewWriter(&buf)
-			part, err := form.CreateFormFile("file", "earlier")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := io.WriteString(part, "earlier bytes"); err != nil {
-				t.Fatal(err)
-			}
-			headers := textproto.MIMEHeader{"Content-Disposition": {`form-data; name="file"; filename="report"`}}
-			switch kind {
-			case "part repeated type":
-				headers["Content-Type"] = []string{"text/plain", "application/octet-stream"}
-			case "part malformed type":
-				headers.Set("Content-Type", "text/plain; charset=")
-			case "part repeated disposition":
-				headers.Add("Content-Disposition", `form-data; name="file"; filename="other"`)
-			case "part malformed disposition":
-				headers.Set("Content-Disposition", `form-data; name="file"; filename=`)
-			case "part missing disposition":
-				headers.Del("Content-Disposition")
-			case "valid extra field":
-				headers.Set("Content-Disposition", `form-data; name="comment"`)
-			}
-			part, err = form.CreatePart(headers)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := io.WriteString(part, "later bytes"); err != nil {
-				t.Fatal(err)
-			}
-			if err := form.Close(); err != nil {
-				t.Fatal(err)
-			}
-			target := "/"
-			types := []string{form.FormDataContentType()}
-			switch kind {
-			case "request repeated type":
-				target, types = "/report", []string{"application/octet-stream", form.FormDataContentType()}
-			case "request malformed type":
-				target, types = "/report", []string{"text/plain; charset="}
-			}
-			req := httptest.NewRequest(http.MethodPost, target, &buf)
-			req.Header["Content-Type"] = types
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, req)
-			if kind == "valid extra field" {
-				if w.Code != http.StatusCreated || parseUploadResponse(t, w).Uploaded != 1 {
-					t.Fatalf("valid form returned %d: %s", w.Code, w.Body)
-				}
-				requireContent(t, filepath.Join(root, "earlier"), "earlier bytes")
-			} else {
-				if w.Code != http.StatusBadRequest {
-					t.Fatalf("ambiguous input returned %d: %s", w.Code, w.Body)
-				}
-				entries, err := os.ReadDir(root)
-				if err != nil || len(entries) != 1 || entries[0].Name() != "report" {
-					t.Fatalf("unexpected entries after rejected form: %v (%v)", entries, err)
-				}
-			}
-			requireContent(t, dest, "original")
 		})
 	}
 }
 
 func TestFilenameUploadPreconditions(t *testing.T) {
 	const old, replacement = "old version", "replacement"
-	for _, multipart := range []bool{false, true} {
-		for _, tc := range []struct {
-			header, value string
-			exists        bool
-			want          int
-		}{
-			{"If-Match", "current", true, 201},
-			{"If-Match", "weak-current", true, 412},
-			{"If-Match", `"stale"`, true, 412},
-			{"If-Match", "*", true, 201},
-			{"If-Match", "*", false, 412},
-			{"If-None-Match", "*", true, 412},
-			{"If-None-Match", "*", false, 201},
-			{"If-None-Match", "weak-current", true, 412},
-			{"If-Unmodified-Since", "stale-date", true, 412},
-			{"If-Unmodified-Since", "current-date", true, 201},
-		} {
-			t.Run(fmt.Sprintf("form=%t/%s=%s/exists=%t", multipart, tc.header, tc.value, tc.exists), func(t *testing.T) {
-				if tc.exists && tc.want == http.StatusCreated {
-					requireReadLease(t)
+	for _, tc := range []struct {
+		header, value string
+		exists        bool
+		want          int
+	}{
+		{"If-Match", "current", true, 201},
+		{"If-Match", "weak-current", true, 412},
+		{"If-Match", `"stale"`, true, 412},
+		{"If-Match", "*", true, 201},
+		{"If-Match", "*", false, 412},
+		{"If-None-Match", "*", true, 412},
+		{"If-None-Match", "*", false, 201},
+		{"If-None-Match", "weak-current", true, 412},
+		{"If-Unmodified-Since", "stale-date", true, 412},
+		{"If-Unmodified-Since", "current-date", true, 201},
+	} {
+		t.Run(fmt.Sprintf("%s=%s/exists=%t", tc.header, tc.value, tc.exists), func(t *testing.T) {
+			if tc.exists && tc.want == http.StatusCreated {
+				requireReadLease(t)
+			}
+			root := t.TempDir()
+			h := newTestHandler(t, root)
+			h.UploadEnabled, h.UploadOverwrite = true, true
+			path := filepath.Join(root, "report")
+			if tc.exists {
+				reviewWrite(t, path, old)
+			}
+			value := tc.value
+			switch value {
+			case "current", "weak-current":
+				value = reviewGet(h, "/report").Header().Get("ETag")
+				if !strings.HasPrefix(value, `"`) {
+					t.Fatalf("expected a strong validator, got %q", value)
 				}
-				root := t.TempDir()
-				h := newTestHandler(t, root)
-				h.UploadEnabled, h.UploadOverwrite = true, true
-				path := filepath.Join(root, "report")
-				if tc.exists {
-					reviewWrite(t, path, old)
+				if tc.value == "weak-current" {
+					value = "W/" + value
 				}
-				value := tc.value
-				switch value {
-				case "current", "weak-current":
-					value = reviewGet(h, "/report").Header().Get("ETag")
-					if !strings.HasPrefix(value, `"`) {
-						t.Fatalf("expected a strong validator, got %q", value)
-					}
-					if tc.value == "weak-current" {
-						value = "W/" + value
-					}
-				case "stale-date", "current-date":
-					info, err := os.Stat(path)
-					if err != nil {
-						t.Fatal(err)
-					}
-					date := info.ModTime().UTC()
-					if value == "stale-date" {
-						date = date.Add(-2 * time.Second)
-					}
-					value = date.Format(http.TimeFormat)
+			case "stale-date", "current-date":
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
 				}
-				r := newRawUploadRequest("/report", replacement)
-				if multipart {
-					r = newUploadRequest(t, "/report", []uploadFixture{{"submitted", replacement}})
+				date := info.ModTime().UTC()
+				if value == "stale-date" {
+					date = date.Add(-2 * time.Second)
 				}
-				r.Header.Set(tc.header, value)
-				w := httptest.NewRecorder()
-				h.ServeHTTP(w, r)
-				if w.Code != tc.want {
-					t.Fatalf("upload returned %d, want %d: %s", w.Code, tc.want, w.Body)
-				}
-				if tc.want == 201 {
-					requireContent(t, path, replacement)
-				} else if tc.exists {
-					requireContent(t, path, old)
-				} else if _, err := os.Lstat(path); !os.IsNotExist(err) {
-					t.Fatalf("unexpected file after failed condition: %v", err)
-				}
-			})
-		}
+				value = date.Format(http.TimeFormat)
+			}
+			r := newRawUploadRequest("/report", replacement)
+			r.Header.Set(tc.header, value)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("upload returned %d, want %d: %s", w.Code, tc.want, w.Body)
+			}
+			if tc.want == 201 {
+				requireContent(t, path, replacement)
+			} else if tc.exists {
+				requireContent(t, path, old)
+			} else if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				t.Fatalf("unexpected file after failed condition: %v", err)
+			}
+		})
 	}
 }
 
@@ -753,7 +366,7 @@ func TestConditionalUploadRequiresOrdinaryFilename(t *testing.T) {
 			root := t.TempDir()
 			h := newTestHandler(t, root)
 			h.UploadEnabled = true
-			r := newUploadRequest(t, "/", []uploadFixture{{"report", "content"}})
+			r := newRawUploadRequest("/", "content")
 			if drop {
 				h.OneTimeUploadDirs = []string{root}
 				r = newRawUploadRequest("/report", "content")
@@ -879,8 +492,17 @@ func TestOneTimeRemovalRequiresDeliveredDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer opened.file.Close()
+	verify := func(ctx context.Context, digest []byte) error {
+		held, err := newPrivateDir(h.Root, root, "hold")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer held.close()
+		request := httptest.NewRequestWithContext(ctx, http.MethodGet, "/report", nil)
+		return h.consumeDownload(request, held, name, opened, digest)
+	}
 	sum := sha256.Sum256([]byte(delivered))
-	if err := h.consumeDownload(t.Context(), h.Root, name, opened, sum[:]); err == nil {
+	if err := verify(t.Context(), sum[:]); err == nil {
 		t.Fatal("accepted a digest for different content")
 	}
 	entries, err := os.ReadDir(root)
@@ -893,7 +515,7 @@ func TestOneTimeRemovalRequiresDeliveredDigest(t *testing.T) {
 	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
 	sum = sha256.Sum256([]byte(current))
-	if err := h.consumeDownload(canceled, h.Root, name, opened, sum[:]); !errors.Is(err, context.Canceled) {
+	if err := verify(canceled, sum[:]); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled verification: %v", err)
 	}
 	requireContent(t, filepath.Join(root, name), current)
@@ -1021,11 +643,10 @@ func TestUploadPreservesNamesAndExistingObjects(t *testing.T) {
 			t.Fatalf("POST %s: %d %s", r.URL, w.Code, w.Body.String())
 		}
 	}
-	post(newUploadRequest(t, "/", []uploadFixture{{Name: " report ", Content: "spaced"}}), 201)
+	post(newRawUploadRequest("/%20report%20", "spaced"), 201)
 	requireContent(t, original, "original")
 	requireContent(t, filepath.Join(root, " report "), "spaced")
-	post(newUploadRequest(t, "/", []uploadFixture{{Name: "dir/report", Content: "wrong"}}), 400)
-	post(newUploadRequest(t, "/missing/", []uploadFixture{{Name: "report", Content: "wrong"}}), 404)
+	post(newRawUploadRequest("/missing/", "wrong"), 404)
 	post(newRawUploadRequest("/report/", "wrong"), 404)
 	if _, err := os.Stat(filepath.Join(root, "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
@@ -1063,17 +684,12 @@ func TestOneTimeUploadWithTempDirInDrop(t *testing.T) {
 	t.Setenv("TMPDIR", root)
 	h := newTestHandler(t, root)
 	h.OneTimeUploadDirs = []string{root}
-	for _, multipart := range []bool{false, true} {
-		content := "raw"
+	for _, content := range []string{"raw", strings.Repeat("a", 17<<20)} {
 		r := newRawUploadRequest("/item", content)
-		if multipart {
-			content = strings.Repeat("a", 17<<20)
-			r = newUploadRequest(t, "/", []uploadFixture{{Name: "item", Content: content}})
-		}
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		if w.Code != 201 {
-			t.Fatalf("multipart=%v: %d %s", multipart, w.Code, w.Body.String())
+			t.Fatalf("%d %s", w.Code, w.Body.String())
 		}
 		name := "item_" + sha256Hex(content)
 		requireContent(t, filepath.Join(root, name), content)
@@ -1159,6 +775,9 @@ func TestRecoveryPreservesBothPublishers(t *testing.T) {
 		t.Fatal(err)
 	}
 	held, err := holdEntry(dir, root, "file")
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skip("filesystem does not support an exclusive rename")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1179,6 +798,27 @@ func TestRecoveryPreservesBothPublishers(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatalf("recovery file visible: %d", w.Code)
 	}
+}
+
+func TestOccupiedRecoveryNamePreservesBothEntries(t *testing.T) {
+	root := t.TempDir()
+	dir := testTree(t, root).Root
+	held, err := newPrivateDir(dir, root, "hold")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.close()
+	if err := dir.WriteFile("report", []byte("current report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := held.Root.WriteFile("report", []byte("earlier report"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := held.hold("report"); err == nil {
+		t.Fatal("moved report into an occupied recovery name")
+	}
+	requireContent(t, filepath.Join(root, "report"), "current report")
+	requireContent(t, held.entryPath("report"), "earlier report")
 }
 
 func TestUploadRetainsDestinationChangedWhileCopying(t *testing.T) {
@@ -1252,63 +892,31 @@ func TestOverwriteLimitsOriginalBytesPerRequest(t *testing.T) {
 	requireReadLease(t)
 	const limit = 4 << 20
 	for _, tc := range []struct {
-		name          string
-		first, second int
-		multipart     bool
-		status        int
+		name   string
+		size   int
+		status int
 	}{
-		{"large to small at limit", limit, 0, false, 201},
-		{"single over limit", limit + 1, 0, false, 413},
-		{"multipart total at limit", limit / 2, limit / 2, true, 201},
-		{"multipart total over limit", limit / 2, limit/2 + 1, true, 413},
+		{"large to small at limit", limit, 201},
+		{"single over limit", limit + 1, 413},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
 			h := newTestHandler(t, root)
 			h.UploadEnabled, h.UploadOverwrite, h.UploadMaxBytes = true, true, limit
-			first := strings.Repeat("a", tc.first)
-			second := strings.Repeat("b", tc.second)
+			first := strings.Repeat("a", tc.size)
 			reviewWrite(t, filepath.Join(root, "first"), first)
 			req := newRawUploadRequest("/first", "small")
-			if tc.multipart {
-				reviewWrite(t, filepath.Join(root, "second"), second)
-				req = newUploadRequest(t, "/", []uploadFixture{{"first", "small"}, {"second", "next"}})
-			}
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, req)
 			if w.Code != tc.status {
 				t.Fatalf("status %d, want %d: %s", w.Code, tc.status, w.Body)
 			}
 			if tc.status == http.StatusCreated {
-				first, second = "small", "next"
+				first = "small"
 			}
 			requireContent(t, filepath.Join(root, "first"), first)
-			if tc.multipart {
-				requireContent(t, filepath.Join(root, "second"), second)
-			}
 		})
 	}
-}
-
-func TestMultipartDeniedOriginalKeepsSiblingAllowance(t *testing.T) {
-	requireReadLease(t)
-	root := t.TempDir()
-	h := newTestHandler(t, root)
-	h.UploadEnabled, h.UploadOverwrite, h.UploadMaxBytes = true, true, 4096
-	h.FilterGlobs = []string{"private*"}
-	// Even inspecting the denied file's size as an overwrite candidate
-	// would exceed the entire request allowance.
-	blocked := strings.Repeat("x", 8192)
-	reviewWrite(t, filepath.Join(root, "private"), blocked)
-	reviewWrite(t, filepath.Join(root, "valid"), "old")
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, newUploadRequest(t, "/", []uploadFixture{{"private", "denied"}, {"valid", "updated"}}))
-	res := parseUploadResponse(t, w)
-	if w.Code != http.StatusMultiStatus || res.Failed != 1 || res.Uploaded != 1 {
-		t.Fatalf("mixed permission request: %d %+v", w.Code, res)
-	}
-	requireContent(t, filepath.Join(root, "private"), blocked)
-	requireContent(t, filepath.Join(root, "valid"), "updated")
 }
 
 func TestUnlimitedUploadStillBoundsOriginalVerification(t *testing.T) {

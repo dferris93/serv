@@ -649,8 +649,12 @@ main() {
   stop_server
 
   log "testing replacement, verification budgets and unlimited upload size"
-  start_server_retry -upload -uploadoverwrite -uploadmaxmb 1 -redirect "/uploads/browser-redirect:/uploads/redirected"
-  run_cases uploads Overwrites Browser
+  start_server_retry -upload -uploadmaxmb 1 -redirect "/uploads/browser-redirect:/uploads/redirected"
+  run_cases uploads Browser
+  stop_server
+
+  start_server_retry -upload -uploadoverwrite -uploadmaxmb 1
+  run_cases uploads Overwrites
   stop_server
   start_server_retry -upload -uploadoverwrite -uploadmaxmb 0
   run_cases uploads Unlimited

@@ -1,6 +1,6 @@
 # Working on serv
 
-serv is a Go HTTP/HTTPS file server. Build with Go 1.25 or later using `make`. Run `./serv -dir ./test` for the example site or `./serv -h` for flag help. The default invocation serves the current directory at `http://127.0.0.1:8889/`. The operator guide and examples are in [README.md](README.md). The installed manual is built from [man/serv.1](man/serv.1).
+serv is a Go HTTP/HTTPS file server. Build with Go 1.27.4 or later using `make`. Run `./serv -dir ./test` for the example site or `./serv -h` for flag help. The default invocation serves the current directory at `http://127.0.0.1:8889/`. The operator guide and examples are in [README.md](README.md). The installed manual is built from [man/serv.1](man/serv.1).
 
 ## Runtime behavior
 
@@ -12,7 +12,7 @@ serv is a Go HTTP/HTTPS file server. Build with Go 1.25 or later using `make`. R
 | Authentication | `-username` and `-password` must both resolve to nonempty values. They accept literals, `env:NAME` or `file:PATH` to JSON credentials. The nearest `.htaccess` overrides them for a subtree. Symlink routes must satisfy alias and target credentials. |
 | Visibility | `-allowdotfiles` enables ordinary dotfiles. `-insecure` permits external symlinks and verified same-directory hardlinks. Filters and access rules still apply. Protect `.htaccess`, reserved staging names and configured TLS, credential and log files on reads, listings and uploads. |
 | Routing and headers | Repeat `-filter` to block matching names, paths and descendants. Repeat `-redirect` for exact-path HTTP 302 redirects or `-header` for success headers. Preserve server-generated framing, validators and private cache policy. |
-| Uploads | `-upload` enables raw filename POSTs and directory multipart POSTs with `file` or `files`. `-uploadmaxmb` limits the whole request (default 100 MiB, zero for unlimited). `-uploadoverwrite` permits verified replacement. Ordinary filename POSTs support conditional writes. The browser form supports selection and drag-and-drop. |
+| Uploads | `-upload` enables one raw file POST per filename URL. `-uploadmaxmb` limits the whole request (default 100 MiB, zero for unlimited). `-uploadoverwrite` permits verified replacement. Ordinary filename POSTs support conditional writes. The browser supports selection and drag-and-drop with per-file progress. Ordinary browser uploads with overwrites enabled accept one file at a time. |
 | One-time downloads | Repeat `-otd` for existing directories inside the served tree. A successful full GET claims, flushes, verifies and removes the file. HEAD, 304 and partial reads retain it. A full transfer needs a Linux read lease. |
 | One-time uploads | Repeat `-otu` to enable write-only drop directories independently of `-upload`. Hide entries, store names with SHA-256 suffixes, reject duplicate content and report retryable scans. Upload and download scopes must be disjoint. |
 

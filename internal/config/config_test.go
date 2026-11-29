@@ -38,6 +38,16 @@ func TestParseRejectsAmbiguousSecurityFlags(t *testing.T) {
 		{"invalid header name", []string{"-header", "Bad Header: value"}, false},
 		{"empty header name", []string{"-header", ": value"}, false},
 		{"invalid header value", []string{"-header", "X-Test: value\nmore"}, false},
+		{"redirect missing delimiter", []string{"-redirect", "/from"}, false},
+		{"redirect missing destination", []string{"-redirect", "/from:   "}, false},
+		{"redirect missing source", []string{"-redirect", ":/to"}, false},
+		{"redirect relative source", []string{"-redirect", "from:/to"}, false},
+		{"redirect control in source", []string{"-redirect", "/from\t:/to"}, false},
+		{"redirect control in destination", []string{"-redirect", "/from:/to\r"}, false},
+		{"redirect bad escape", []string{"-redirect", "/from:/bad%2"}, false},
+		{"redirect malformed authority", []string{"-redirect", "/from:https://[::1/"}, false},
+		{"redirect empty http host", []string{"-redirect", "/from:http://:8080/path"}, false},
+		{"redirect empty https host", []string{"-redirect", "/from:https:///path"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			flag.CommandLine = flag.NewFlagSet("serv", flag.ContinueOnError)
@@ -47,6 +57,22 @@ func TestParseRejectsAmbiguousSecurityFlags(t *testing.T) {
 				t.Fatalf("Parse(%q) returned %v", tc.flags, err)
 			}
 		})
+	}
+}
+
+func TestRedirectsKeepRelativeAndAbsoluteDestinations(t *testing.T) {
+	redirects, err := parseRedirects(multiValueFlag{
+		"/manual: /obsolete", " /manual : ../index.html?tab=a:b#part",
+		"/site: https://example.test:8443/docs", "/root:/docs/",
+		"/query:?view=full", "/fragment:#top",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(redirects) != 5 || redirects["/manual"] != "../index.html?tab=a:b#part" ||
+		redirects["/site"] != "https://example.test:8443/docs" || redirects["/root"] != "/docs/" ||
+		redirects["/query"] != "?view=full" || redirects["/fragment"] != "#top" {
+		t.Fatalf("redirect destinations changed: %v", redirects)
 	}
 }
 

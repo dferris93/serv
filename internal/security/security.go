@@ -242,21 +242,43 @@ func (t Tree) IsSensitivePath(relPath string, sensitive []SensitiveFile) bool {
 		if fullPath == file.ConfiguredPath || (resolved != "" && (resolved == file.Path || resolved == file.ConfiguredPath)) {
 			return true
 		}
-		if info != nil {
-			if file.Info != nil && os.SameFile(info, file.Info) {
-				return true
+		if info == nil && resolved != "" {
+			// A missing credential symlink is still a reserved upload name
+			// even when -dir used a different spelling of the pinned root.
+			if rel, ok := t.pinnedInputRelative(file.ConfiguredPath); ok {
+				configured, _, err := t.Resolve(rel)
+				if err == nil && configured == resolved {
+					return true
+				}
 			}
-			// Rotation may replace or retarget a configured file. Protect the
-			// current inode and its aliases as well as the startup inode.
-			if file.ConfiguredPath == "" {
+		}
+	}
+	return t.IsSensitiveFile(info, sensitive)
+}
+
+// IsSensitiveFile checks the supplied inode, including the current target of
+// each configured path after rotation or a rename of the serving root.
+func (t Tree) IsSensitiveFile(info os.FileInfo, sensitive []SensitiveFile) bool {
+	if info == nil {
+		return false
+	}
+	for _, file := range sensitive {
+		if os.SameFile(info, file.Info) {
+			return true
+		}
+		if file.ConfiguredPath == "" {
+			continue
+		}
+		current, _ := os.Stat(file.ConfiguredPath)
+		if os.SameFile(info, current) {
+			return true
+		}
+		paths := [2]string{file.ConfiguredPath, file.Path}
+		for i, name := range paths {
+			if i == 1 && name == paths[0] {
 				continue
 			}
-			current, _ := os.Stat(file.ConfiguredPath)
-			if os.SameFile(info, current) {
-				return true
-			}
-			rootPrefix := strings.TrimSuffix(t.Root.Name(), string(os.PathSeparator)) + string(os.PathSeparator)
-			if rel, ok := strings.CutPrefix(file.ConfiguredPath, rootPrefix); ok {
+			if rel, ok := t.pinnedInputRelative(name); ok {
 				pinned, _ := t.Stat(rel)
 				if os.SameFile(info, pinned) {
 					return true
@@ -264,8 +286,16 @@ func (t Tree) IsSensitivePath(relPath string, sensitive []SensitiveFile) bool {
 			}
 		}
 	}
-
 	return false
+}
+
+// Input spellings below either startup root name continue to refer to the
+// pinned tree for access control, even after the configured root alias moves.
+func (t Tree) pinnedInputRelative(name string) (string, bool) {
+	if rel, ok := rootSuffix(t.ConfiguredRoot, name); ok {
+		return rel, true
+	}
+	return rootSuffix(t.Root.Name(), name)
 }
 
 func (t Tree) LoadHtaccessCredentials(relPath string) (HtaccessCredentials, bool, error) {
@@ -351,10 +381,41 @@ func (t Tree) readHtaccess(relPath string, expected os.FileInfo) (HtaccessCreden
 	if err != nil {
 		return HtaccessCredentials{}, err
 	}
-	if !info.Mode().IsRegular() || !os.SameFile(info, expected) {
+	if !info.Mode().IsRegular() || !sameInputVersion(info, expected) {
 		return HtaccessCredentials{}, fmt.Errorf(".htaccess changed during authorization")
 	}
-	return parseHtaccess(file)
+	source := &io.LimitedReader{R: file, N: info.Size()}
+	creds, err := parseHtaccess(source)
+	if err != nil {
+		return HtaccessCredentials{}, err
+	}
+	if source.N != 0 {
+		return HtaccessCredentials{}, fmt.Errorf(".htaccess changed during authorization")
+	}
+	if err := t.verifyHtaccessVersion(relPath, resolvedRel, info); err != nil {
+		return HtaccessCredentials{}, err
+	}
+	return creds, nil
+}
+
+// Re-resolve the policy name, including any symlink, before accepting
+// credentials. Rotation or an in-place edit invalidates the snapshot.
+func (t Tree) verifyHtaccessVersion(relPath, resolvedRel string, info os.FileInfo) error {
+	_, currentRel, err := t.Resolve(relPath)
+	if err != nil {
+		return err
+	}
+	if currentRel != resolvedRel {
+		return fmt.Errorf(".htaccess target changed during authorization")
+	}
+	current, err := t.LstatResolved(currentRel)
+	if err != nil {
+		return err
+	}
+	if !sameInputVersion(info, current) {
+		return fmt.Errorf(".htaccess changed during authorization")
+	}
+	return nil
 }
 
 func parseHtaccess(file io.Reader) (HtaccessCredentials, error) {

@@ -542,7 +542,7 @@ func TestFiltersFollowStoredNamesAndKeepDistinctSpellings(t *testing.T) {
 				if directory {
 					parent, name = "/"+url.PathEscape(other)+"/", "new"
 				}
-				request := newUploadRequest(t, parent, []uploadFixture{{name, "uploaded"}})
+				request := newRawUploadRequest(parent+url.PathEscape(name), "uploaded")
 				out := httptest.NewRecorder()
 				h.ServeHTTP(out, request)
 				if alias {
@@ -669,20 +669,16 @@ func TestMissingOrReplacedTransferRootCannotBeUploadedAsFile(t *testing.T) {
 				if existing {
 					reviewWrite(t, configured, "local replacement")
 				}
-				for _, request := range []*http.Request{
-					newRawUploadRequest("/"+policy, "raw data"),
-					newUploadRequest(t, "/", []uploadFixture{{policy, "form data"}}),
-				} {
-					w := httptest.NewRecorder()
-					h.ServeHTTP(w, request)
-					if w.Code < 400 {
-						t.Fatalf("upload to configured directory name returned %d", w.Code)
-					}
-					if existing {
-						requireContent(t, configured, "local replacement")
-					} else if _, err := os.Lstat(configured); !os.IsNotExist(err) {
-						t.Fatalf("upload created policy pathname: stat error %v", err)
-					}
+				request := newRawUploadRequest("/"+policy, "raw data")
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, request)
+				if w.Code < 400 {
+					t.Fatalf("upload to configured directory name returned %d", w.Code)
+				}
+				if existing {
+					requireContent(t, configured, "local replacement")
+				} else if _, err := os.Lstat(configured); !os.IsNotExist(err) {
+					t.Fatalf("upload created policy pathname: stat error %v", err)
 				}
 			})
 		}
@@ -882,25 +878,20 @@ func TestUploadOriginPolicy(t *testing.T) {
 			dir := t.TempDir()
 			h := newTestHandler(t, dir)
 			h.UploadEnabled = true
-			for _, multipart := range []bool{false, true} {
-				name := fmt.Sprintf("file-%t", multipart)
-				r := newRawUploadRequest("/"+name, "body")
-				if multipart {
-					r = newUploadRequest(t, "/", []uploadFixture{{Name: name, Content: "body"}})
-				}
-				r.Header.Set("Sec-Fetch-Site", tc.site)
-				r.Header.Set("Origin", tc.origin)
-				w := httptest.NewRecorder()
-				h.ServeHTTP(w, r)
-				if w.Code != tc.status {
-					t.Fatalf("multipart=%v status=%d want %d", multipart, w.Code, tc.status)
-				}
-				p := filepath.Join(dir, name)
-				if tc.status == 201 {
-					requireContent(t, p, "body")
-				} else if _, err := os.Stat(p); !os.IsNotExist(err) {
-					t.Fatalf("unexpected upload: %v", err)
-				}
+			name := "file"
+			r := newRawUploadRequest("/"+name, "body")
+			r.Header.Set("Sec-Fetch-Site", tc.site)
+			r.Header.Set("Origin", tc.origin)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d want %d", w.Code, tc.status)
+			}
+			p := filepath.Join(dir, name)
+			if tc.status == 201 {
+				requireContent(t, p, "body")
+			} else if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("unexpected upload: %v", err)
 			}
 		})
 	}
@@ -1100,33 +1091,4 @@ func TestDuplicateScanRespectsAccessPolicy(t *testing.T) {
 			requireContent(t, filepath.Join(root, oneTimeUploadFilename("submission", sha256Hex(data))), data)
 		})
 	}
-}
-
-func TestMultipartDuplicateScanSharesRequestBudget(t *testing.T) {
-	dir := t.TempDir()
-	h := newTestHandler(t, dir)
-	h.OneTimeUploadDirs = []string{dir}
-	const size = 3 << 20
-	reviewWrite(t, filepath.Join(dir, "existing-a"), strings.Repeat("a", size))
-	reviewWrite(t, filepath.Join(dir, "existing-b"), strings.Repeat("b", size-1))
-	files := []uploadFixture{{"first", strings.Repeat("x", size)}, {"second", strings.Repeat("y", size-1)}}
-	response := httptest.NewRecorder()
-	h.ServeHTTP(response, newUploadRequest(t, "/", files))
-	result := parseUploadResponse(t, response)
-	if response.Code != http.StatusMultiStatus || response.Header().Get("Retry-After") == "" ||
-		result.Uploaded != 1 || result.Failed != 1 || len(result.Files) != 2 || result.Files[1].Message != errScanBusy.Error() {
-		t.Fatalf("batch response %d: %+v", response.Code, result)
-	}
-	first := filepath.Join(dir, oneTimeUploadFilename("first", sha256Hex(files[0].Content)))
-	second := filepath.Join(dir, oneTimeUploadFilename("second", sha256Hex(files[1].Content)))
-	requireContent(t, first, files[0].Content)
-	if _, err := os.Stat(second); !os.IsNotExist(err) {
-		t.Fatal("published second file before completing its duplicate check")
-	}
-	retry := httptest.NewRecorder()
-	h.ServeHTTP(retry, newRawUploadRequest("/second", files[1].Content))
-	if retry.Code != http.StatusCreated {
-		t.Fatalf("retry response %d: %s", retry.Code, retry.Body.String())
-	}
-	requireContent(t, second, files[1].Content)
 }

@@ -15,7 +15,7 @@ import (
 
 // Publish completed uploads atomically. Keeping the directory handle open
 // prevents parent symlink swaps from redirecting writes outside the root.
-func (h *Handler) writeUploadedFile(ctx context.Context, dir *os.Root, name string, src io.Reader, overwrite bool, target *uploadTarget) error {
+func (h *Handler) writeUploadedFile(ctx context.Context, dir *os.Root, name string, src io.Reader, overwrite bool, target *uploadTarget) (publishErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -51,15 +51,15 @@ func (h *Handler) writeUploadedFile(ctx context.Context, dir *os.Root, name stri
 		temp.Close()
 		return err
 	}
-	cleanup := created
-	defer func() {
-		if cleanup != nil {
-			if visible, err := stage.Root.Lstat(name); err == nil && os.SameFile(cleanup, visible) {
-				_ = stage.Root.Remove(name)
-			}
-		}
-	}()
-	uploaded, err := prepareUpload(dir, name, temp, original, src)
+	defer func() { stage.discardUnpublished(name, created, publishErr) }()
+	// A previously absent filename can be equivalent to ".htaccess" under
+	// the destination filesystem's lookup rules. Probe the private entry in
+	// its freshly created sibling staging directory before writing any bytes.
+	if policy, err := security.MatchesPolicyEntry(name, created, stage.Root.Lstat); err != nil || policy {
+		temp.Close()
+		return fmt.Errorf("cannot establish a non-policy upload filename")
+	}
+	uploaded, err := prepareUpload(dir, name, temp, original, src, target)
 	if err != nil {
 		return err
 	}
@@ -68,6 +68,10 @@ func (h *Handler) writeUploadedFile(ctx context.Context, dir *os.Root, name stri
 		return fmt.Errorf("upload staging changed during copy")
 	}
 
+	toRetire := uploaded
+	var installed os.FileInfo // ctime after the link or exchange
+	verifyDirectory := func() error { return h.validateUploadParent(target, stage) }
+	var displacedFile *os.File
 	if original == nil {
 		if err := target.conditions.check(nil, ""); err != nil {
 			return err
@@ -83,8 +87,10 @@ func (h *Handler) writeUploadedFile(ctx context.Context, dir *os.Root, name stri
 		}
 		visible, err := dir.Lstat(name)
 		if err != nil || !sameVersion(uploaded, visible) {
+			h.Logger.Printf("Upload destination %q changed during publication. Recover upload from %q", name, stage.entryPath(name))
 			return errors.Join(errUploadPublished, fmt.Errorf("destination changed during publication"))
 		}
+		installed = visible
 	} else {
 		// Hold the displaced inode through publication. An existing writer can
 		// otherwise keep writing to an unlinked file after a successful upload.
@@ -133,29 +139,41 @@ func (h *Handler) writeUploadedFile(ctx context.Context, dir *os.Root, name stri
 			if err != nil || !sameVersion(original, displaced) || !visibleUpload || !removalGuardIntact(old) {
 				// Restore a racing publisher when our upload still occupies the
 				// public name. Verify what the rollback actually displaced too.
-				cleanup = nil
 				if visibleUpload && exchangeFiles(stage, name) == nil {
 					back, err := stage.Root.Lstat(name)
-					if err == nil && sameVersion(uploaded, back) {
-						cleanup = uploaded
+					restored, statErr := dir.Lstat(name)
+					if err == nil && sameVersion(uploaded, back) && statErr == nil && sameVersion(displaced, restored) {
+						// The original name must be durable before removing the
+						// private entry produced by the rollback exchange.
+						if err := errors.Join(stage.public.Sync(), stage.fd.Sync()); err != nil {
+							h.Logger.Printf("Syncing rollback for %q failed. Check recovery entry %q: %v", name, stage.entryPath(name), err)
+							return errors.Join(errUploadPublished, err)
+						}
+						err = verifyDirectory()
+						if err == nil {
+							err = stage.retirePublishedEntry(name, restored, back)
+						}
+						if err != nil {
+							h.Logger.Printf("Cleaning up rollback for %q failed at %q: %v", name, stage.entryPath(name), err)
+							return errors.Join(errUploadPublished, err)
+						}
+						return fmt.Errorf("destination changed during publication")
 					}
 				}
-				if cleanup == nil {
-					h.Logger.Printf("Upload destination %q changed during publication. Recover displaced entry from %q", name, stage.entryPath(name))
-					return errUploadPublished
-				}
-				return fmt.Errorf("destination changed during publication")
+				h.Logger.Printf("Upload destination %q changed during publication. Recover displaced entry from %q", name, stage.entryPath(name))
+				return errUploadPublished
 			}
-			cleanup = displaced
-			if err := errors.Join(stage.fd.Sync(), stage.public.Sync()); err != nil {
-				// Keep the old inode available until the replacement is durable.
-				cleanup = nil
-				h.Logger.Printf("Syncing replacement for %q failed. Recover original from %q: %v", name, stage.entryPath(name), err)
-				return errors.Join(errUploadPublished, err)
-			}
+			installed = visible
+			toRetire = displaced
+			displacedFile = old
 		case errors.Is(err, errors.ErrUnsupported), errors.Is(err, syscall.ENOSYS), errors.Is(err, syscall.EINVAL):
-			if err := replaceWithoutExchange(ctx, dir, stage, name, original, uploaded, old); err != nil {
-				h.Logger.Printf("Could not replace %q: %v", name, err)
+			installed, err = replaceWithoutExchange(ctx, dir, stage, name, original, uploaded, old, verifyDirectory)
+			if err != nil {
+				if errors.Is(err, errUploadPublished) {
+					h.Logger.Printf("Could not confirm replacement for %q. Check staged upload %q: %v", name, stage.entryPath(name), err)
+				} else {
+					h.Logger.Printf("Could not replace %q: %v", name, err)
+				}
 				return err
 			}
 		default:
@@ -163,23 +181,27 @@ func (h *Handler) writeUploadedFile(ctx context.Context, dir *os.Root, name stri
 		}
 	}
 
-	visible, err = stage.Root.Lstat(name)
-	if err != nil || !os.SameFile(cleanup, visible) {
-		cleanup = nil
-		return errors.Join(errUploadPublished, fmt.Errorf("staging entry changed during publication"))
-	}
-	if err := stage.Root.Remove(name); err != nil {
+	// Keep the private recovery copy until both names have been synced.
+	if err := errors.Join(stage.fd.Sync(), stage.public.Sync()); err != nil {
+		h.Logger.Printf("Syncing publication for %q failed. Check recovery entry %q: %v", name, stage.entryPath(name), err)
 		return errors.Join(errUploadPublished, err)
 	}
-	cleanup = nil
-	if err := stage.public.Sync(); err != nil {
-		h.Logger.Printf("Syncing upload directory %q: %v", target.TargetDir, err)
+	if displacedFile != nil && !removalGuardIntact(displacedFile) {
+		h.Logger.Printf("Writer requested displaced file %q during publication. Recover original from %q", name, stage.entryPath(name))
+		return errors.Join(errUploadPublished, errDestinationBusy)
+	}
+	err = verifyDirectory()
+	if err == nil {
+		err = stage.retirePublishedEntry(name, installed, toRetire)
+	}
+	if err != nil {
+		h.Logger.Printf("Retiring staging entry for %q failed at %q: %v", name, stage.entryPath(name), err)
 		return errors.Join(errUploadPublished, err)
 	}
 	return nil
 }
 
-func (h *Handler) validatePublication(ctx context.Context, target *uploadTarget, stage *privateDir, name string) error {
+func (h *Handler) validateUploadParent(target *uploadTarget, stage *privateDir) error {
 	if target.scanRoot != nil {
 		scope := h.oneTimeUploadScopeDir(target.TargetDir)
 		rel, err := filepath.Rel(h.Root.Name(), scope)
@@ -203,6 +225,13 @@ func (h *Handler) validatePublication(ctx context.Context, target *uploadTarget,
 	parent, err := stage.public.Stat()
 	if statErr != nil || err != nil || !os.SameFile(now, parent) {
 		return fmt.Errorf("upload directory changed during copy")
+	}
+	return nil
+}
+
+func (h *Handler) validatePublication(ctx context.Context, target *uploadTarget, stage *privateDir, name string) error {
+	if err := h.validateUploadParent(target, stage); err != nil {
+		return err
 	}
 	if err := h.checkUploadACLs(ctx, filepath.ToSlash(filepath.Join(target.RelDir, name))); err != nil {
 		return err
@@ -246,8 +275,8 @@ func (v *destinationVersion) matches(other *destinationVersion) bool {
 	return sameVersion(v.info, other.info) && sameChangeTime(v.info, other.info)
 }
 
-func prepareUpload(dir *os.Root, name string, temp *os.File, original os.FileInfo, src io.Reader) (os.FileInfo, error) {
-	_, err := io.Copy(temp, src)
+func prepareUpload(dir *os.Root, name string, temp *os.File, original os.FileInfo, src io.Reader, target *uploadTarget) (os.FileInfo, error) {
+	_, err := target.copyBody(temp, src)
 	if err == nil && original != nil {
 		err = preserveAccess(dir, name, original, temp)
 	}
@@ -278,10 +307,10 @@ func preserveAccess(dir *os.Root, name string, original os.FileInfo, temp *os.Fi
 
 // Filesystems without atomic exchange still get a no-clobber install. A
 // failed install restores the old entry or leaves it in the recovery folder.
-func replaceWithoutExchange(ctx context.Context, dir *os.Root, stage *privateDir, name string, original, uploaded os.FileInfo, old *os.File) error {
+func replaceWithoutExchange(ctx context.Context, dir *os.Root, stage *privateDir, name string, original, uploaded os.FileInfo, old *os.File, verifyDirectory func() error) (os.FileInfo, error) {
 	held, err := holdEntry(dir, stage.parentPath, name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer held.close()
 	info, err := held.Root.Lstat(name)
@@ -298,17 +327,26 @@ func replaceWithoutExchange(ctx context.Context, dir *os.Root, stage *privateDir
 		err = stage.publish(name)
 	}
 	if err != nil {
-		return errors.Join(err, restoreEntry(held, name))
+		if restoreErr := restoreEntry(held, name); restoreErr != nil {
+			return nil, errors.Join(errUploadPublished, err, fmt.Errorf("restoring %q from %q: %w", name, held.entryPath(name), restoreErr))
+		}
+		return nil, err
 	}
 	current, err := dir.Lstat(name)
 	if err != nil || !sameVersion(uploaded, current) {
-		return errors.Join(errUploadPublished, fmt.Errorf("recover original from %q", held.entryPath(name)))
+		return nil, errors.Join(errUploadPublished, fmt.Errorf("recover original from %q", held.entryPath(name)))
 	}
 	if err := errors.Join(held.fd.Sync(), held.public.Sync()); err != nil {
-		return errors.Join(errUploadPublished, fmt.Errorf("recover original from %q: %w", held.entryPath(name), err))
+		return nil, errors.Join(errUploadPublished, fmt.Errorf("recover original from %q: %w", held.entryPath(name), err))
 	}
-	if err := held.Root.Remove(name); err != nil {
-		return errors.Join(errUploadPublished, err)
+	if !removalGuardIntact(old) {
+		return nil, errors.Join(errUploadPublished, fmt.Errorf("recover original from %q: %w", held.entryPath(name), errDestinationBusy))
 	}
-	return nil
+	if err := verifyDirectory(); err != nil {
+		return nil, errors.Join(errUploadPublished, fmt.Errorf("recover original from %q: %w", held.entryPath(name), err))
+	}
+	if err := held.retirePublishedEntry(name, current, info); err != nil {
+		return nil, errors.Join(errUploadPublished, fmt.Errorf("retiring recovery entry %q: %w", held.entryPath(name), err))
+	}
+	return current, nil
 }

@@ -14,7 +14,7 @@ import (
 	"serv/internal/security"
 )
 
-// A cold scan may read the largest part's size or 4 MiB across the request.
+// A cold scan may read the uploaded file's size or 4 MiB, whichever is greater.
 // A cached mismatch costs one extra byte from each comparable candidate.
 const coldScanBytes int64 = 4 << 20
 

@@ -17,6 +17,9 @@ const maxSnapshotBytes = 1 << 20
 
 func readFileVersion(file *os.File, info os.FileInfo) ([]byte, string, error) {
 	if info.Size() > maxSnapshotBytes {
+		if !fileVersionMatches(file, info) {
+			return nil, "", fmt.Errorf("file changed before delivery")
+		}
 		return nil, "", nil
 	}
 	data := make([]byte, info.Size())
@@ -37,21 +40,39 @@ func fileVersionMatches(file *os.File, expected os.FileInfo) bool {
 }
 
 func serveFileContent(w http.ResponseWriter, r *http.Request, opened *openedPath) {
+	// ServeContent uses the first field line for each condition. Entity-tag
+	// lists can span lines, and overlooking a match can consume a one-time file.
+	for _, field := range []string{"If-Match", "If-None-Match"} {
+		values := r.Header.Values(field)
+		if _, err := parseTagList(values); err != nil {
+			http.Error(w, "invalid download precondition", http.StatusBadRequest)
+			return
+		}
+		if len(values) > 1 {
+			r = r.Clone(r.Context())
+			r.Header.Set(field, strings.Join(values, ","))
+		}
+	}
+	if len(r.Header.Values("If-Modified-Since")) > 1 || len(r.Header.Values("If-Unmodified-Since")) > 1 {
+		http.Error(w, "ambiguous download precondition", http.StatusBadRequest)
+		return
+	}
 	data, tag, err := readFileVersion(opened.file, opened.info)
 	if err != nil {
 		http.Error(w, "file changed before delivery", http.StatusServiceUnavailable)
 		return
 	}
-	var source io.ReadSeeker = opened.file
+	// HEAD, Range and conditional responses must describe the same size as
+	// the verified metadata, even if a local writer is changing a large file.
+	var source io.ReadSeeker = io.NewSectionReader(opened.file, 0, opened.info.Size())
 	if tag != "" {
 		w.Header().Set("ETag", tag)
 		source = bytes.NewReader(data)
 	} else {
 		w.Header().Del("ETag")
 	}
-	const maxRanges = 200
 	ranges := r.Header.Values("Range")
-	if len(ranges) > 1 || (len(ranges) == 1 && strings.Count(ranges[0], ",") >= maxRanges) {
+	if len(ranges) > 0 && !validRangeRequest(ranges, r.Header.Values("If-Range")) {
 		// Let ServeContent evaluate all normal HTTP preconditions first.
 		// A single invalid specifier then produces 416 without parsing an
 		// unbounded multipart request on older supported Go releases.
@@ -70,6 +91,45 @@ func serveFileContent(w http.ResponseWriter, r *http.Request, opened *openedPath
 		delivery.rangeRequested = len(r.Header.Values("Range")) != 0
 	}
 	http.ServeContent(w, r, opened.info.Name(), opened.info.ModTime(), source)
+}
+
+func validRangeRequest(ranges, condition []string) bool {
+	const maxRanges = 200
+	if len(ranges) != 1 || strings.Count(ranges[0], ",") >= maxRanges {
+		return false
+	}
+	spec, ok := strings.CutPrefix(ranges[0], "bytes=")
+	if !ok || strings.Trim(spec, ", \t") == "" {
+		return false
+	}
+	if len(condition) == 0 {
+		return true
+	}
+	if len(condition) != 1 {
+		return false
+	}
+	// A stale If-Range discards the Range before ServeContent sees it.
+	// Only a syntactically valid conditional range can request a full file.
+	for piece := range strings.SplitSeq(spec, ",") {
+		piece = strings.Trim(piece, " \t")
+		if piece == "" {
+			continue
+		}
+		first, last, ok := strings.Cut(piece, "-")
+		if !ok || first == "" && last == "" {
+			return false
+		}
+		start, startErr := strconv.ParseUint(first, 10, 63)
+		end, endErr := strconv.ParseUint(last, 10, 63)
+		if first != "" && startErr != nil || last != "" && endErr != nil || first != "" && last != "" && start > end {
+			return false
+		}
+	}
+	if _, err := http.ParseTime(condition[0]); err == nil {
+		return true
+	}
+	tags, err := parseTagList(condition)
+	return err == nil && len(tags) == 1 && strings.HasPrefix(tags[0], `"`) && tags[0] == condition[0]
 }
 
 type rejectedRangeResponse struct {

@@ -27,6 +27,9 @@ func parseUploadConditions(header http.Header) (*uploadConditions, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(header.Values("If-Unmodified-Since")) > 1 {
+		return nil, errors.New("ambiguous upload precondition date")
+	}
 	// HTTP ignores an invalid date and gives If-Match precedence over it.
 	since, _ := http.ParseTime(header.Get("If-Unmodified-Since"))
 	return &uploadConditions{match: match, none: none, unmodified: since}, nil
@@ -36,7 +39,7 @@ func parseTagList(values []string) ([]string, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
-	list := strings.TrimSpace(strings.Join(values, ","))
+	list := strings.Trim(strings.Join(values, ","), " \t")
 	if list == "*" {
 		return []string{"*"}, nil
 	}
@@ -44,7 +47,7 @@ func parseTagList(values []string) ([]string, error) {
 	var tags []string
 	for list != "" {
 		if list[0] == ',' {
-			list = strings.TrimSpace(list[1:])
+			list = strings.Trim(list[1:], " \t")
 			continue
 		}
 		value := strings.TrimPrefix(list, "W/")
@@ -63,7 +66,7 @@ func parseTagList(values []string) ([]string, error) {
 		}
 		consumed := len(list) - len(value) + end + 2
 		tags = append(tags, list[:consumed])
-		list = strings.TrimSpace(list[consumed:])
+		list = strings.Trim(list[consumed:], " \t")
 		if list != "" && list[0] != ',' {
 			return nil, malformed
 		}

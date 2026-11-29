@@ -38,7 +38,10 @@ frame.addEventListener("load", async () => {
     drop.items.add(new File(["drop"], "browser-drop"));
     const dropped = finished(doc);
     doc.getElementById("upload-zone").dispatchEvent(new DragEvent("drop", {dataTransfer: drop}));
+    const progress = doc.getElementById("upload-progress");
+    report.progressStarted = !progress.hidden && progress.value === 0;
     report.dropped = await dropped;
+    report.progressFinished = !progress.hidden && progress.value === 100;
 
     const redirect = new DataTransfer();
     redirect.items.add(new File(["redirect"], "browser-redirect"));

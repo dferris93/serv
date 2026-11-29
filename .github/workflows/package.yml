@@ -77,13 +77,19 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Configure artifact replacement for a moved tag
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !github.event.created && !github.event.deleted }}
+        run: |
+          yq '.release.replace_existing_artifacts = true | .release.mode = "replace"' .goreleaser.yaml > "$RUNNER_TEMP/goreleaser-retag.yaml"
+          echo "RELEASE_CONFIG=$RUNNER_TEMP/goreleaser-retag.yaml" >> "$GITHUB_ENV"
+
       - name: Publish tagged release
         if: ${{ startsWith(github.ref, 'refs/tags/') }}
         uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
           version: "~> v2"
-          args: release --clean
+          args: release --clean --config ${{ env.RELEASE_CONFIG || '.goreleaser.yaml' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

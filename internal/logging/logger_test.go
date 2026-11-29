@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func captureStdout(t *testing.T, fn func()) string {
@@ -101,6 +103,84 @@ func TestNewLoggerFile(t *testing.T) {
 	}
 }
 
+func TestInheritedLogStreamsPreserveFileAndCallerOffsets(t *testing.T) {
+	const history = "previous log records\n"
+	path := filepath.Join(t.TempDir(), "combined.log")
+	if err := os.WriteFile(path, []byte(history), 0600); err != nil {
+		t.Fatal(err)
+	}
+	openAt := func(offset int64) *os.File {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	out, diag := openAt(1), openAt(4)
+	original := os.Stdout
+	os.Stdout = out
+	defer func() { os.Stdout = original }()
+	access, closeAccess, err := NewLogger("-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnostics, closeDiagnostics := NewDiagnosticLogger(diag)
+	diagnostics.SetFlags(0)
+	access.Print("access record")
+	diagnostics.Print("diagnostic record")
+	access.Print("another access record")
+	if err := closeAccess(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeDiagnostics(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != history+"access record\ndiagnostic record\nanother access record\n" {
+		t.Fatalf("combined log %q, %v", data, err)
+	}
+	for file, offset := range map[*os.File]int64{out: 1, diag: 4} {
+		pos, err := file.Seek(0, io.SeekCurrent)
+		if err != nil || pos != offset {
+			t.Errorf("inherited stream offset = %d, want %d (%v)", pos, offset, err)
+		}
+		flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+		if err != nil || flags&unix.O_APPEND != 0 {
+			t.Errorf("inherited stream flags changed or unavailable: %#x, %v", flags, err)
+		}
+	}
+}
+
+func TestDiagnosticPipeRemainsOwnedByCaller(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	logger, closeLogger := NewDiagnosticLogger(write)
+	logger.SetFlags(0)
+	logger.Print("from logger")
+	if err := closeLogger(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := write.WriteString("from caller\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := write.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(read)
+	if err != nil || string(got) != "from logger\nfrom caller\n" {
+		t.Fatalf("pipe output %q, %v", got, err)
+	}
+}
+
 func TestDiagnosticLoggerPreservesProtectedInput(t *testing.T) {
 	root := t.TempDir()
 	input := filepath.Join(root, "config")
@@ -124,7 +204,8 @@ func TestDiagnosticLoggerPreservesProtectedInput(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			logger := NewDiagnosticLogger(output, protected)
+			logger, closeDiagnostics := NewDiagnosticLogger(output, protected)
+			defer closeDiagnostics()
 			logger.Print("diagnostic message")
 			if err := output.Close(); err != nil {
 				t.Fatal(err)

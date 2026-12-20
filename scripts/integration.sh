@@ -219,6 +219,14 @@ start_server_retry() {
     sleep 0.1
     if kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
       SERVER_PORT="${port}"
+      # Record options on live listeners, excluding their values and all
+      # deliberately invalid invocations in the startup tests.
+      local arg
+      for arg in -port "$@"; do
+        if [[ "$arg" =~ ^-[a-z][a-z0-9-]*$ ]]; then
+          printf '%s\n' "$arg" >>"$TMP_DIR/flags"
+        fi
+      done
       return 0
     fi
     if grep -qi "address already in use" "${LOG_FILE}"; then
@@ -407,10 +415,18 @@ wait_for_log_contains() {
 }
 
 run_cases() {
-  local suite="$1"
-  shift
-  SERV_TEST_SITE="$SITE_DIR" SERV_TEST_PORT="$SERVER_PORT" SERV_TEST_LOG="$LOG_FILE" \
-    python3 -B "$ROOT_DIR/scripts/integration/$suite.py" -v "$@"
+  SERV_TEST_BIN="$BIN_PATH" SERV_TEST_SITE="$SITE_DIR" SERV_TEST_FLAGS="$TMP_DIR/flags" \
+    SERV_TEST_PORT="$SERVER_PORT" SERV_TEST_LOG="$LOG_FILE" \
+    python3 -B "$ROOT_DIR/scripts/integration/runner.py" "$TMP_DIR/cases" "$@"
+}
+
+# Run in a subshell so PID_FILE continues to refer to the primary listener.
+start_peer() {
+  SERVER_PID=""
+  PID_STATE="$TMP_DIR/peer.pid"
+  LOG_FILE="$TMP_DIR/peer.log"
+  trap stop_server EXIT
+  start_server_retry "$@"
 }
 
 main() {
@@ -431,15 +447,20 @@ main() {
   fi
 
   setup_site
+  if [[ "${SERV_TEST_STRICT:-0}" == 1 ]]; then
+    [[ "$(uname -s)" == Linux && "$EUID" != 0 ]] || fail "strict tests require a regular Linux user"
+    [[ "$SYMLINK_READY" == 1 && "$HARDLINK_READY" == 1 ]] || fail "strict tests require symlinks and hardlinks"
+    require_cmd setfacl
+  fi
   if [[ -z "$BIN_INPUT" ]]; then
     build_binary
   fi
 
   log "testing CLI help, invalid configurations and protected startup inputs"
-  python3 "$ROOT_DIR/scripts/integration/startup.py" "$BIN_PATH"
+  run_cases startup
 
   log "testing transfer timeouts"
-  start_server_retry -transfertimeout 500ms -upload
+  start_server_retry -transfertimeout 500ms -upload -otd otd
   run_cases timeouts
   stop_server
 
@@ -449,14 +470,18 @@ main() {
   stop_server
 
   log "testing negotiated compression, validators and raw ranges"
-  start_server_retry -compress -header "Vary: Origin"
+  start_server_retry -compress -otd otd -header "Vary: Origin"
   run_cases reads Compression
+  stop_server
+  start_server_retry -compress -header "Cache-Control: public, no-transform"
+  expect_body hello "http://127.0.0.1:$SERVER_PORT/hello.txt" -H 'Accept-Encoding: gzip'
+  expect_no_header Content-Encoding "http://127.0.0.1:$SERVER_PORT/hello.txt" -H 'Accept-Encoding: gzip'
   stop_server
 
   log "testing HTTP"
   local port
   start_server_retry -filter "*.log" -filter archives -redirect "/r:https://example.com" \
-    -redirect "/home:/hello.txt" -header "X-Test: ok" -header "X-Second: two" \
+    -redirect "/home:/hello.txt" -redirect "/protected/redirect:/hello.txt" -header "X-Test: ok" -header "X-Second: two" \
     -header 'ETag: configured' -header 'Content-Length: 999'
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
@@ -585,20 +610,17 @@ main() {
   (
     # The peer has its own process state and log. The public PID_FILE still names the first server.
     peer_of="$SERVER_PORT"
-    SERVER_PID=""
-    PID_STATE="$TMP_DIR/peer.pid"
-    LOG_FILE="$TMP_DIR/peer.log"
-    trap stop_server EXIT
-    start_server_retry -otd otd -otd second-out -otu drop -otu second-drop
+    start_peer -otd otd -otd second-out -otu drop -otu second-drop
     SERV_TEST_PEER_PORT="$peer_of" run_cases transfers
   )
   stop_server
 
   log "testing HTTP allowdotfiles + insecure"
-  start_server_retry -allowdotfiles -insecure
+  start_server_retry -allowdotfiles -insecure -upload -uploadoverwrite -filter '*.log'
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
   expect_body "secret" "http://127.0.0.1:${port}/.hidden"
+  SERV_TEST_SYMLINK="$SYMLINK_READY" SERV_TEST_HARDLINK="$HARDLINK_READY" run_cases reads Visibility
   if [[ "${SYMLINK_READY}" == "1" ]]; then
     expect_body "outside" "http://127.0.0.1:${port}/escape.txt"
   fi
@@ -667,14 +689,23 @@ main() {
   expect_file_absent "${SITE_DIR}/uploads/.htaccess"
   stop_server
 
-  log "testing replacement, verification budgets and unlimited upload size"
+  log "testing resumable uploads and browser file selection, drops and retries"
   start_server_retry -upload -resume -uploadmaxmb 9 -otu drop -redirect "/uploads/browser-redirect:/uploads/redirected"
   run_cases uploads Resumable
   run_cases uploads Browser
   stop_server
 
-  start_server_retry -upload -uploadoverwrite -uploadmaxmb 1
-  run_cases uploads Overwrites
+  log "testing upload session capacity and restart"
+  start_server_retry -upload -resume -uploadmaxmb -1 -transfertimeout 0
+  run_cases uploads BeforeRestart
+  stop_server
+  start_server_retry -upload -resume
+  run_cases uploads AfterRestart
+  stop_server
+
+  log "testing replacement, verification budgets and unlimited upload size"
+  start_server_retry -upload -uploadoverwrite -uploadmaxmb 1 -resume
+  run_cases uploads Overwrites BrowserOverwrite
   stop_server
   start_server_retry -upload -uploadoverwrite -uploadmaxmb 0
   run_cases uploads Unlimited
@@ -684,8 +715,12 @@ main() {
   local signed_site="$TMP_DIR/signed"
   mkdir -p "$signed_site/drop" "$signed_site/once"
   openssl rand -out "$signed_site/link.key" 32
-  start_server_retry -dir "$signed_site" -linkkey "$signed_site/link.key" -upload -resume -otu drop -otd once -filter blocked
-  SITE_DIR="$signed_site" SERV_TEST_BIN="$BIN_PATH" run_cases links
+  start_server_retry -dir "$signed_site" -linkkey "$signed_site/link.key" -upload -resume -otu drop -otd once \
+    -filter blocked -compress -redirect /redirect:/blocked
+  SITE_DIR="$signed_site" run_cases links SignedLinks
+  stop_server
+  start_server_retry -dir "$signed_site" -linkkey "$signed_site/link.key" -username reader -password fixture
+  SITE_DIR="$signed_site" run_cases links SignedReadOnly
   stop_server
 
   log "testing a renamed serving root"
@@ -710,6 +745,7 @@ main() {
   log "testing bcrypt generation, authentication and directory overrides"
   local pass_hash pass_url
   pass_hash="$(printf '%s\n' 'fixture' | "$BIN_PATH" -hashpassword)"
+  echo '-hashpassword' >>"$TMP_DIR/flags"
   printf '{"passwordhash":"%s"}\n' "$pass_hash" >"$SITE_DIR/hash.json"
   mkdir "$SITE_DIR/hashed"
   printf 'user: local\npasswordhash: %s\n' "$pass_hash" >"$SITE_DIR/hashed/.htaccess"
@@ -727,6 +763,14 @@ main() {
   expect_status 201 "$pass_url/hashed/uploaded" -u local:fixture --data-binary contents
   printf 'password: fixture\n' >>"$SITE_DIR/hashed/.htaccess"
   expect_status 404 "$pass_url/hashed/file" -u local:fixture
+  stop_server
+  export SERV_TEST_HASH="$pass_hash"
+  start_server_retry -username reader -passwordhash env:SERV_TEST_HASH
+  expect_body hello "http://127.0.0.1:$SERVER_PORT/hello.txt" -u reader:fixture
+  stop_server
+  unset SERV_TEST_HASH
+  start_server_retry -username reader -passwordhash "$pass_hash"
+  expect_body hello "http://127.0.0.1:$SERVER_PORT/hello.txt" -u reader:fixture
   stop_server
 
   log "testing multiple users, protected user file and subtree credentials"
@@ -810,6 +854,7 @@ EOF
     expect_body hello "http://[::1]:$SERVER_PORT/hello.txt"
     stop_server
   else
+    [[ "${SERV_TEST_STRICT:-0}" != 1 ]] || fail "strict tests require IPv6 loopback"
     log "skipping IPv6 listener (no IPv6 loopback)"
   fi
 
@@ -839,7 +884,7 @@ EOF
   stop_server
 
   log "testing mTLS"
-  start_server_retry -cert "${TLS_DIR}/server.pem" -key "${TLS_DIR}/server.key" -cacert "${TLS_DIR}/ca.pem" -mtls
+  start_server_retry -cert "${TLS_DIR}/server.pem" -key "${TLS_DIR}/server.key" -cacert "${TLS_DIR}/ca.pem" -mtls -upload -resume
   port="${SERVER_PORT}"
   wait_for_url "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
   expect_tls_failure "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem"
@@ -854,6 +899,18 @@ EOF
   expect_status "404" "https://127.0.0.1:${port}/tls/ca.pem" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
   expect_status "200" "https://127.0.0.1:${port}/tls/client.pem" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
   expect_status "200" "https://127.0.0.1:${port}/tls/client.key" --cacert "${TLS_DIR}/ca.pem" --cert "${TLS_DIR}/client.pem" --key "${TLS_DIR}/client.key"
+  # Both certificates are trusted and use the same client key. Only the
+  # original certificate can inspect or finish this partial upload.
+  local mtls_url="https://127.0.0.1:$port/uploads/mtls"
+  local mtls_args=(--cacert "$TLS_DIR/ca.pem" --key "$TLS_DIR/client.key" -H "$resume_id")
+  local owner=("${mtls_args[@]}" --cert "$TLS_DIR/client.pem")
+  local other=("${mtls_args[@]}" --cert "$TMP_DIR/chain/client-chain.pem")
+  expect_status 204 "$mtls_url" "${owner[@]}" -H 'Content-Range: bytes 0-2/6' --data-binary abc
+  expect_status 404 "$mtls_url" "${other[@]}" --head
+  expect_status 409 "$mtls_url" "${other[@]}" -H 'Content-Range: bytes 3-5/6' --data-binary xyz
+  expect_file_absent "$SITE_DIR/uploads/mtls"
+  expect_status 201 "$mtls_url" "${owner[@]}" -H 'Content-Range: bytes 3-5/6' --data-binary def
+  expect_file_content abcdef "$SITE_DIR/uploads/mtls"
   stop_server
 
   log "testing TLS certificate chains and mTLS with basic auth"
@@ -880,21 +937,25 @@ EOF
   expect_tls_failure "$url" --cacert "$TLS_DIR/ca.pem" --cert "$pki/untrusted.pem" --key "$pki/untrusted.key"
   stop_server
 
-  log "testing HTTP/3 over QUIC with mTLS and TCP fallback"
+  log "testing HTTP/3 with mTLS, HTTP/2 fallback, shared limits and streamed Zstandard"
   start_server_retry -cert "$TLS_DIR/server.pem" -key "$TLS_DIR/server.key" \
     -mtls -cacert "$TLS_DIR/ca.pem" -http3 -upload -maxconnections 3
   url="https://127.0.0.1:$SERVER_PORT"
   expect_header Alt-Svc "h3=\":$SERVER_PORT\"; ma=86400" "$url/hello.txt" "${client_options[@]}"
-  (cd "$ROOT_DIR" && SERV_TEST_HTTP3="$url" SERV_TEST_TLS="$TLS_DIR" \
-    go test -count=1 -run '^TestLiveHTTP3$' ./scripts/integration)
-  grep -q 'POST /uploads/http3.txt HTTP/3.0' "$LOG_FILE" || fail "missing HTTP/3 access log"
-  stop_server
-
-  log "testing HTTP/3 HEAD for streamed compression and directory listings"
+  # Run the whole Go integration package with both listeners available. A
+  # renamed or newly added test must never disappear behind a -run filter.
   python3 -c 'import sys; sys.stdout.buffer.write(b"x" * (2 << 20))' >"$SITE_DIR/large.txt"
-  start_server_retry -cert "$TLS_DIR/server.pem" -key "$TLS_DIR/server.key" -http3 -compress
-  (cd "$ROOT_DIR" && SERV_TEST_HTTP3_HEAD="https://127.0.0.1:$SERVER_PORT" SERV_TEST_TLS="$TLS_DIR" \
-    go test -count=1 -run '^TestLiveHTTP3Head$' ./scripts/integration)
+  (
+    start_peer -cert "$TLS_DIR/server.pem" -key "$TLS_DIR/server.key" -http3 -compress -maxconnections 2
+    cd "$ROOT_DIR"
+    SERV_TEST_HTTP3="$url" SERV_TEST_HTTP3_PUBLIC="https://127.0.0.1:$SERVER_PORT" SERV_TEST_TLS="$TLS_DIR" \
+      go test -v -count=1 ./scripts/integration | tee "$TMP_DIR/live-go.log"
+  )
+  grep -q '^--- PASS: ' "$TMP_DIR/live-go.log" || fail "no live Go tests ran"
+  if grep -q -- '--- SKIP: ' "$TMP_DIR/live-go.log"; then
+    fail "a live Go test was skipped"
+  fi
+  wait_for_log_contains 'POST /uploads/http3.txt HTTP/3.0'
   stop_server
 
   log "testing SIGHUP certificate rotation with mTLS"
@@ -908,6 +969,7 @@ EOF
   expect_tls_failure "https://127.0.0.1:$SERVER_PORT/hello.txt" --cacert "$TLS_DIR/ca.pem"
   stop_server
 
+  run_cases --check
   log "integration checks passed"
 }
 

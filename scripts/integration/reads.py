@@ -23,6 +23,30 @@ class Links(HTMLParser):
 
 
 class Compression(ServerCase):
+    def test_identity_and_unacceptable_encodings(self):
+        raw = b"hello\n"
+        encoded = {"Accept-Encoding": "gzip, zstd"}
+        for extra in ({"Cache-Control": "no-transform"}, {"Accept-Encoding": "identity, gzip;q=0.4"}):
+            fields, body = self.request("GET", "/hello.txt", 200, headers={**encoded, **extra})
+            self.assertNotIn("Content-Encoding", fields)
+            self.assertEqual(body, raw)
+            self.assertEqual(fields["ETag"], f'"{digest(raw)}"')
+        fields, _ = self.request("GET", "/hello.txt", 406, headers={"Accept-Encoding": "*;q=0"})
+        self.assertEqual(fields["Cache-Control"], "no-store")
+        self.assertNotIn("Content-Encoding", self.request("GET", "/", 200, headers=encoded)[0])
+        archive = self.site / "already.gz"
+        archive.write_bytes(gzip.compress(raw))
+        fields, body = self.request("GET", "/already.gz", 200, headers=encoded)
+        self.assertNotIn("Content-Encoding", fields)
+        self.assertEqual(body, archive.read_bytes())
+        auth = {"Authorization": "Basic " + base64.b64encode(b"ht:pass").decode()}
+        for url, extra in (("/protected/secret.txt", auth), ("/otd/once.txt", {})):
+            fields, _ = self.request("HEAD", url, 200, headers={**encoded, **extra})
+            self.assertNotIn("Content-Encoding", fields)
+            self.assertEqual(fields["Cache-Control"], "no-store")
+            self.request("GET", url, 406, headers={**extra, "Accept-Encoding": "gzip, identity;q=0"})
+        self.assertEqual((self.site / "otd/once.txt").read_bytes(), b"download once\n")
+
     def test_content_codings(self):
         path = self.site / "compressed.txt"
         self.addCleanup(path.unlink, missing_ok=True)
@@ -97,6 +121,7 @@ class Public(ServerCase):
             headers, data = self.request("GET", url, 304, headers=condition)
             self.assertEqual(data, b"")
             self.assertEqual(headers["ETag"], tag)
+            self.assertEqual(headers["X-Second"], "two")
         self.request("GET", url, 412, headers={"If-Match": '"stale"'})
         for validator, status in ((tag, 206), ('"stale"', 200), (last_modified, 200)):
             headers, data = self.request("GET", url, status,
@@ -135,9 +160,57 @@ class Public(ServerCase):
         self.assertNotIn("/archives/", Links(self.request("GET", "/", 200)[1]).hrefs)
         for source, dest in (("/r", "https://example.com"), ("/home", "/hello.txt")):
             self.assertEqual(self.request("GET", source, 302)[0]["Location"], dest)
+        self.request("GET", "/home/child", 404)
+        self.request("GET", "/protected/redirect", 401)
+        auth = {"Authorization": "Basic " + base64.b64encode(b"ht:pass").decode()}
+        self.request("GET", "/protected/redirect", 302, headers=auth)
+
+
+class Visibility(ServerCase):
+    def test_dotfiles_and_reserved_names(self):
+        folder = self.site / "visibility"
+        folder.mkdir()
+        self.request("POST", "/visibility/.ordinary", 201, b"visible")
+        self.assertEqual(self.request("GET", "/visibility/.ordinary", 200)[1], b"visible")
+        hidden = [".serv-upload-private", "filtered.log"]
+        for name in hidden:
+            (folder / name).write_bytes(b"keep")
+        if os.environ["SERV_TEST_SYMLINK"] == "1":
+            (folder / "link").symlink_to("filtered.log")
+            hidden.append("link")
+        if os.environ["SERV_TEST_HARDLINK"] == "1":
+            os.link(folder / "filtered.log", folder / "alias")
+            os.link(self.site / "hello.txt", folder / "cross-dir")
+            self.addCleanup((folder / "cross-dir").unlink)
+            hidden.extend(["alias", "cross-dir"])
+        hrefs = Links(self.request("GET", "/visibility/", 200)[1]).hrefs
+        self.assertIn("/visibility/.ordinary", hrefs)
+        for name in hidden:
+            url = "/visibility/" + name
+            with self.subTest(name=name):
+                original = (folder / name).read_bytes()
+                self.assertNotIn(url, hrefs)
+                self.request("GET", url, 404)
+                self.request("POST", url, 404, b"replacement")
+                self.assertEqual((folder / name).read_bytes(), original)
 
 
 class Downloads(ServerCase):
+    def test_multiple_header_lines_and_range_limits(self):
+        # http.client emits each differently cased key as a separate line.
+        url = "/otd/once.txt"
+        content = (self.site / url[1:]).read_bytes()
+        tag = f'"{digest(content)}"'
+        part = {"Range": "bytes=0-2"}
+        for extra in ({"range": "bytes=4-5"}, {"If-Range": "W/" + tag},
+                      {"If-Range": tag, "if-range": tag}, {"Range": "bytes=" + ",".join(["0-0"] * 201)}):
+            self.request("GET", url, 416, headers={**part, **extra})
+        self.request("GET", url, 304, headers={**part, "If-Range": "invalid",
+                                              "If-None-Match": '"old"', "if-none-match": tag})
+        _, received = self.request("GET", url, 206, headers={**part, "If-Match": '"old"', "if-match": tag})
+        self.assertEqual(received, content[:3])
+        self.assertEqual((self.site / url[1:]).read_bytes(), content)
+
     def test_full_download_requires_writable_parent(self):
         folder = self.site / "otd/read-only"
         folder.mkdir()

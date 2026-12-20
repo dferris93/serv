@@ -8,6 +8,12 @@ import sys
 import tempfile
 import unittest
 
+binary = os.environ.get("SERV_TEST_BIN")
+
+
+def help_flags(text):
+    return set(re.findall(r"^  (-[a-z][a-z0-9-]*)\b", text, re.MULTILINE))
+
 
 class Startup(unittest.TestCase):
     def setUp(self):
@@ -37,10 +43,31 @@ class Startup(unittest.TestCase):
         self.assertIn("127.0.0.1", help_result.stderr)
         self.assertIn("(default 8889)", help_result.stderr)
 
+    def test_hashpassword_rejects_invalid_input(self):
+        for value in (b"", b"\n", b"first\nsecond\n", b"x" * 73):
+            with self.subTest(length=len(value)):
+                result = subprocess.run([binary, "-hashpassword"], input=value, cwd=self.root,
+                                        capture_output=True, timeout=4)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"1 to 72 bytes", result.stderr)
+
+    def test_link_issuer_requires_one_absolute_file_url(self):
+        (self.root / "key").write_bytes(os.urandom(32))
+        options = [binary, "-linkkey", "key", "-linkttl", "5m"]
+        for url in ("/relative", "https://example.org/", "https://example.org/dir/",
+                    "https://user@example.org/file", "https://example.org/a?b", "https://example.org/a#b"):
+            with self.subTest(url=url):
+                result = subprocess.run([*options, "-downloadlink", url], cwd=self.root,
+                                        capture_output=True, timeout=4)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"absolute HTTP(S) file URL", result.stderr)
+
     def test_documented_options_match_help(self):
         result = self.run_serv("-h")
         self.assertEqual(result.returncode, 0)
-        flags = set(re.findall(r"^  (-[a-z][a-z0-9-]*)\b", result.stderr, re.MULTILINE))
+        flags = help_flags(result.stderr)
         self.assertTrue(flags)
         repo = Path(__file__).resolve().parents[2]
         readme = (repo / "README.md").read_text()

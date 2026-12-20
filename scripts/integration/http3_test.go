@@ -3,26 +3,36 @@ package integration
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/quic-go/quic-go/http3"
 )
 
-// Use a QUIC-only client so a fallback to TCP cannot hide a broken listener.
-func quicClient(t *testing.T, certs ...tls.Certificate) *http.Client {
+func clientTLS(t *testing.T, certs ...tls.Certificate) *tls.Config {
 	t.Helper()
 	roots := x509.NewCertPool()
 	ca, err := os.ReadFile(filepath.Join(os.Getenv("SERV_TEST_TLS"), "ca.pem"))
 	if err != nil || !roots.AppendCertsFromPEM(ca) {
 		t.Fatalf("read client trust bundle: %v", err)
 	}
-	tr := &http3.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, Certificates: certs}}
+	return &tls.Config{RootCAs: roots, Certificates: certs}
+}
+
+// Use a QUIC-only client so a fallback to TCP cannot hide a broken listener.
+func quicClient(t *testing.T, certs ...tls.Certificate) *http.Client {
+	t.Helper()
+	tr := &http3.Transport{TLSClientConfig: clientTLS(t, certs...)}
 	t.Cleanup(func() { tr.Close() })
 	return &http.Client{Transport: tr, Timeout: 5 * time.Second}
 }
@@ -69,12 +79,75 @@ func TestLiveHTTP3(t *testing.T) {
 	}
 }
 
-func TestLiveHTTP3Head(t *testing.T) {
-	url := os.Getenv("SERV_TEST_HTTP3_HEAD")
+func TestLiveHTTP2AndHTTP3(t *testing.T) {
+	url := os.Getenv("SERV_TEST_HTTP3_PUBLIC")
 	if url == "" {
 		t.Skip("run scripts/integration.sh for the live HTTP/3 listener")
 	}
-	client := quicClient(t)
+	h3 := quicClient(t)
+	tcp := &http.Transport{TLSClientConfig: clientTLS(t), ForceAttemptHTTP2: true}
+	t.Cleanup(tcp.CloseIdleConnections)
+	h2 := &http.Client{Transport: tcp, Timeout: 5 * time.Second}
+	decoder, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoder.Close()
+	// Keep a connection on each transport while opening further streams.
+	for _, tc := range []struct {
+		client *http.Client
+		major  int
+	}{{h3, 3}, {h2, 2}} {
+		t.Run(fmt.Sprintf("HTTP%d", tc.major), func(t *testing.T) {
+			for _, file := range []struct{ path, want string }{
+				{"/hello.txt", "hello\n"}, {"/large.txt", strings.Repeat("x", 2<<20)},
+			} {
+				req, err := http.NewRequest("GET", url+file.path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Accept-Encoding", "gzip, zstd")
+				resp, err := tc.client.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil || resp.StatusCode != 200 || resp.ProtoMajor != tc.major || resp.Header.Get("Content-Encoding") != "zstd" {
+					t.Fatalf("%s %s %s: %v, %v", file.path, resp.Proto, resp.Status, resp.Header, err)
+				}
+				decoded, err := decoder.DecodeAll(data, nil)
+				if err != nil || string(decoded) != file.want {
+					t.Fatalf("%s: decoded %d bytes, error %v", file.path, len(decoded), err)
+				}
+			}
+		})
+	}
+	// The cap is two per IP across protocols. A third TCP handshake must
+	// fail even though the server has only one existing TCP connection.
+	dial := func() (*tls.Conn, error) {
+		return tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", strings.TrimPrefix(url, "https://"), clientTLS(t))
+	}
+	if extra, err := dial(); err == nil {
+		extra.Close()
+		t.Fatal("connection limit did not count QUIC and TCP together")
+	} else if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) && !errors.Is(err, syscall.EPIPE) {
+		t.Fatalf("expected the server to close the excess connection, got %v", err)
+	}
+	tcp.CloseIdleConnections()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn, err := dial()
+		if err == nil {
+			conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TCP slot was not released: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	for _, tc := range []struct{ path, encoding, size string }{
 		{"/", "", ""},
 		{"/large.txt", "gzip", ""},
@@ -86,7 +159,7 @@ func TestLiveHTTP3Head(t *testing.T) {
 			t.Fatal(err)
 		}
 		req.Header.Set("Accept-Encoding", tc.encoding)
-		resp, err := client.Do(req)
+		resp, err := h3.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}

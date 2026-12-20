@@ -20,6 +20,13 @@ UPLOADS = "/uploads/"
 
 
 class Uploads(ServerCase):
+    def test_existing_file_needs_overwrite(self):
+        url = UPLOADS + "keep.txt"
+        self.request("POST", url, 201, b"first")
+        self.check_results(self.request("POST", url, 400, b"second"), ("keep.txt", "error"))
+        self.request("POST", url, 412, b"second", {"If-None-Match": "*"})
+        self.assertEqual(self.request("GET", url, 200)[1], b"first")
+
     def test_raw_filename_and_empty_file(self):
         page = self.request("GET", UPLOADS, 200)[1]
         self.assertIn(b'id="upload-form"', page)
@@ -58,6 +65,7 @@ class Uploads(ServerCase):
                 self.assertLess(time.monotonic(), deadline, "no intermediate progress")
                 time.sleep(0.02)
             self.assertEqual(fields["Cache-Control"], "no-store")
+            self.assertEqual(fields["Serv-Upload-Active"], "1")
             self.request("HEAD", url, 404, headers={"Serv-Upload-ID": "0" * 32})
             self.request("HEAD", url + "-other", 404, headers=token)
             self.request("POST", url, 409, b"collision", token)
@@ -73,6 +81,12 @@ class Uploads(ServerCase):
         url = UPLOADS + "rejected"
         for headers, code in [
             ({"Origin": "https://another.example"}, 403),
+            ({"Sec-Fetch-Site": "cross-site"}, 403),
+            ({"Content-Type": "invalid;"}, 400),
+            ({"Content-Type": "text/plain", "content-type": "application/json"}, 400),
+            ({"Serv-Upload-ID": "short"}, 400),
+            ({"Serv-Upload-ID": "a" * 32, "serv-upload-id": "b" * 32}, 400),
+            ({"If-Match": "invalid"}, 400),
             ({"Content-Encoding": "gzip"}, 415),
             ({"Content-Transfer-Encoding": "base64"}, 415),
             ({"Content-Range": "bytes 0-2/4"}, 400),
@@ -118,6 +132,34 @@ class Uploads(ServerCase):
 
 
 class Overwrites(ServerCase):
+    def test_ambiguous_preconditions_and_verification_limit(self):
+        name = "conditional"
+        url = UPLOADS + name
+        path = self.site / "uploads" / name
+        self.request("POST", url, 412, b"missing", {"If-Match": "*"})
+        self.assertFalse(path.exists())
+        original = b"unchanged"
+        path.write_bytes(original)
+        date = self.request("HEAD", url, 200)[0]["Last-Modified"]
+        self.request("POST", url, 400, b"x", {"If-Unmodified-Since": date, "if-unmodified-since": date})
+        self.assertEqual(path.read_bytes(), original)
+        path.write_bytes(b"x" * (MIB + 1))
+        self.request("POST", url, 413, b"small")
+        self.assertEqual(path.read_bytes(), b"x" * (MIB + 1))
+
+    @unittest.skipUnless(sys.platform == "linux", "replacement requires a Linux read lease")
+    def test_resumed_overwrite_rechecks_destination(self):
+        path = self.site / "uploads/version-change"
+        url = UPLOADS + path.name
+        path.write_bytes(b"original")
+        tag = self.request("HEAD", url, 200)[0]["ETag"]
+        token = {"Serv-Upload-ID": os.urandom(16).hex(), "If-Match": tag}
+        self.request("POST", url, 204, b"abc", {**token, "Content-Range": "bytes 0-2/6"})
+        self.assertEqual(path.read_bytes(), b"original")
+        self.request("POST", url, 201, b"concurrent replacement", {"If-Match": tag})
+        self.request("POST", url, 412, b"def", {**token, "Content-Range": "bytes 3-5/6"})
+        self.assertEqual(path.read_bytes(), b"concurrent replacement")
+
     def test_versioned_replace_preserves_metadata(self):
         path = self.site / "uploads/versioned"
         url = UPLOADS + path.name
@@ -159,6 +201,33 @@ class Overwrites(ServerCase):
 
 
 class Resumable(ServerCase):
+    def test_retry_incomplete_chunk_with_bound_preconditions(self):
+        url = UPLOADS + "retry-chunk"
+        token = {"Serv-Upload-ID": os.urandom(16).hex()}
+        first = {**token, "If-None-Match": "*", "Content-Range": "bytes 0-2/6"}
+        last = {**first, "Content-Range": "bytes 3-5/6"}
+        self.request("POST", url, 400, b"abc", {"Content-Range": first["Content-Range"]})
+        self.request("POST", url, 400, b"a", first)
+        self.request("POST", url, 204, b"abc", first)
+        self.request("POST", url, 409, b"abc", first)
+        self.request("POST", url, 409, b"def", {**last, "Content-Range": "bytes 3-5/7"})
+        self.request("POST", url, 409, b"def", {**token, "Content-Range": last["Content-Range"]})
+        self.request("POST", url, 409, b"entire file", token)
+        self.request("HEAD", url, 404, headers={**token, "Host": "other.example"})
+        self.request("HEAD", url + "-other", 404, headers=token)
+        # A chunked body has no declared length. A partial write or an extra
+        # byte must roll back to the previously acknowledged offset.
+        for chunk in (b"X", b"WXYZ"):
+            self.request("POST", url, 400, iter([chunk]), last)
+            fields, _ = self.request("HEAD", url, 204, headers=token)
+            self.assertEqual(fields["Serv-Upload-Offset"], "3")
+            self.assertEqual(fields["Serv-Upload-Received"], "3")
+            self.assertNotIn("Serv-Upload-Active", fields)
+            self.request("GET", url, 404)
+        self.request("POST", url, 201, b"def", last)
+        self.assertEqual(self.request("GET", url, 200)[1], b"abcdef")
+        self.request("HEAD", url, 404, headers=token)
+
     def test_ordered_chunks(self):
         url = UPLOADS + "resumed"
         path = self.site / "uploads/resumed"
@@ -188,18 +257,53 @@ class Resumable(ServerCase):
         self.request("GET", "/drop/" + stored, 404)
 
 
-class Browser(ServerCase):
-    def test_live_file_picker_drop_and_redirect(self):
+# Keep Host, path and token constant across different listening ports.
+RESTART = {"Host": "upload.example", "Serv-Upload-ID": "a" * 32}
+
+
+class BeforeRestart(ServerCase):
+    def test_capacity_and_reuse(self):
+        def url(i):
+            return f"/uploads/session-{i}"
+
+        first = {**RESTART, "Content-Range": "bytes 0-0/2"}
+        last = {**RESTART, "Content-Range": "bytes 1-1/2"}
+        # Negative limits select the 100 MiB default even for small chunks.
+        self.request("POST", url(0), 413, b"a", {**first, "Content-Range": f"bytes 0-0/{100 * MIB + 1}"})
+        for i in range(64):
+            self.request("POST", url(i), 204, b"a", first)
+        self.request("POST", url(64), 503, b"a", first)
+        self.request("POST", url(1), 201, b"b", last)
+        self.request("POST", url(64), 204, b"a", first)
+        self.request("HEAD", url(0), 204, headers=RESTART)
+        self.assertEqual([p.name for p in (self.site / "uploads").glob("session-*")], ["session-1"])
+
+
+class AfterRestart(ServerCase):
+    def test_partial_files_do_not_survive_restart(self):
+        url = "/uploads/session-0"
+        self.request("HEAD", url, 404, headers=RESTART)
+        self.request("POST", url, 409, b"b", {**RESTART, "Content-Range": "bytes 1-1/2"})
+        self.request("GET", url, 404)
+        self.assertEqual(self.request("GET", "/uploads/session-1", 200)[1], b"ab")
+        self.request("POST", url, 201, b"new", RESTART)
+        self.assertEqual(self.request("GET", url, 200)[1], b"new")
+
+
+class BrowserCase(ServerCase):
+    def run_browser(self, scenario):
         browser = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
         if not browser:
             self.fail("the integration suite requires Chrome or Chromium on PATH for live browser uploads")
         shutil.copyfile(Path(__file__).with_name("browser.html"), self.site / "browser.html")
         report = self.site / "browser-result.json"
-        profile = self.site.parent / "browser-profile"
+        self.assertFalse(report.exists())
+        self.addCleanup(report.unlink, missing_ok=True)
+        profile = self.site.parent / ("browser-profile-" + scenario)
         with tempfile.TemporaryFile() as diagnostics:
             chrome = subprocess.Popen([
                 browser, "--headless", "--no-first-run", "--disable-background-networking",
-                f"--user-data-dir={profile}", f"http://127.0.0.1:{self.port}/browser.html",
+                f"--user-data-dir={profile}", f"http://127.0.0.1:{self.port}/browser.html?{scenario}",
             ], stdout=diagnostics, stderr=diagnostics, start_new_session=True, env={
                 **os.environ, "XDG_CONFIG_HOME": str(profile / "config"), "XDG_CACHE_HOME": str(profile / "cache"),
             })
@@ -217,18 +321,40 @@ class Browser(ServerCase):
                 except subprocess.TimeoutExpired:
                     os.killpg(chrome.pid, signal.SIGKILL)
                     chrome.wait()
-        self.assertEqual(json.loads(report.read_text()), {
+        return json.loads(report.read_text())
+
+
+class Browser(BrowserCase):
+    def test_live_file_picker_drop_and_redirect(self):
+        self.assertEqual(self.run_browser("ordinary"), {
             "selected": "2 file(s) selected.", "submitted": "Uploaded 2, failed 0.",
             "dropped": "Uploaded 1, failed 0.", "progressStarted": True, "progressFinished": True,
             "resumed": "Uploaded 1, failed 0.", "chunks": ["bytes 0-4194303/4194305", "bytes 4194304-4194304/4194305",
                                                         "bytes 4194304-4194304/4194305"],
             "redirect": "Uploaded 0, failed 0, unconfirmed 1.",
+            "writeOnly": "Uploaded 1, failed 0.",
         })
         for name in ("browser #1.txt", "browser 100%.txt"):
             self.assertEqual((self.site / "uploads" / name).read_text(), name)
         self.assertEqual((self.site / "uploads/browser-drop").read_text(), "drop")
         self.assertEqual((self.site / "uploads/browser-resume").read_bytes(), bytes(4 * MIB) + b"!")
         self.assertFalse((self.site / "uploads/redirected").exists())
+        stored = self.site / "drop" / ("browser_" + digest(b"submission") + ".txt")
+        self.assertEqual(stored.read_bytes(), b"submission")
+        self.request("GET", "/drop/" + stored.name, 404)
+
+
+class BrowserOverwrite(BrowserCase):
+    @unittest.skipUnless(sys.platform == "linux", "replacement requires a Linux read lease")
+    def test_single_file_replacement(self):
+        path = self.site / "uploads/browser-replace"
+        path.write_bytes(b"original")
+        self.assertEqual(self.run_browser("overwrite"), {
+            "multiple": False, "rejected": "Upload one file at a time when overwrites are enabled.",
+            "replaced": "Uploaded 1, failed 0.",
+        })
+        self.assertEqual(path.read_bytes(), b"replacement")
+        self.assertFalse((self.site / "uploads/browser-extra").exists())
 
 
 class Unlimited(ServerCase):

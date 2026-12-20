@@ -344,3 +344,15 @@ scripts/integration.sh
 The integration script builds the binary, runs it on local loopback ports, and creates temporary files and certificates. It uses Bash, Go, curl, OpenSSL, Python 3 (standard library), and headless Chrome or Chromium on `PATH`. Run as a regular user with temporary storage on a filesystem supporting Linux read leases and advisory locks for the full transfer suite. The unlimited upload case writes just over 100 MiB. Install `setfacl` for the Linux ACL preservation test and enable IPv6 loopback for the IPv6 listener test. Node.js enables the rendered-form JavaScript tests in the Go suite.
 
 Set `BIN_PATH=./serv` to test an existing executable. Set `KEEP_TMP=1` to retain the integration fixtures or `PID_FILE=/path/to/new.pid` to expose the current test server PID during the run. For race detection and static checks, run `go test -race ./...` and `go vet ./...` respectively.
+
+GitHub Actions runs unit tests and then `SERV_TEST_STRICT=1 scripts/integration.sh` on pull requests, pushes to `main` or `master`, pushes of `v*` tags and manual runs. Packaging depends on both jobs passing. Strict mode requires a non-root Linux user, hardlinks, symlinks, POSIX ACL tools and IPv6 loopback. It fails on skipped integration tests. The runner also checks that every CLI flag in `serv -h` was exercised and every discovered Python test was selected exactly once.
+
+| Live checks | Where to find them |
+| --- | --- |
+| CLI help, configuration errors, credentials, logging, IP rules, TLS and mTLS | `scripts/integration.sh`, `startup.py`, `reload.py` |
+| Listings, filters, permissions, redirects, caching, compression and ranges | `reads.py` |
+| Uploads, resume, overwrite, browser interactions and expiring links | `uploads.py`, `browser.html`, `links.py` |
+| One-time transfers, stalled connections and per-IP limits | `reads.py`, `uploads.py`, `transfers.py`, `timeouts.py`, `limits.py` |
+| HTTP/2, HTTP/3, shared TCP/QUIC limits and Zstandard decoding | `http3_test.go` |
+
+The scenario files live in `scripts/integration/`. Run the shell script to start the listeners needed by the live Go tests. The ordinary Go suite also tests timing and filesystem failures that are difficult to reproduce on demand, including the 15-minute expiry of idle upload sessions.

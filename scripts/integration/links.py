@@ -1,5 +1,6 @@
 """Exercise offline issuance and the matching signed-only listener."""
 
+import base64
 import os
 from pathlib import Path
 import subprocess
@@ -10,7 +11,7 @@ import unittest
 from client import ServerCase, digest
 
 
-class SignedLinks(ServerCase):
+class LinkCase(ServerCase):
     def issue(self, kind, path, ttl="1m"):
         origin = f"http://127.0.0.1:{self.port}"
         result = subprocess.check_output([
@@ -18,6 +19,9 @@ class SignedLinks(ServerCase):
             "-linkttl", ttl, f"-{kind}link", origin + path,
         ], text=True, timeout=4).strip()
         self.assertTrue(result.startswith(origin + path + "?serv-link="))
+        if record := os.environ.get("SERV_TEST_FLAGS"):
+            with open(record, "a") as out:
+                print("-linkttl", f"-{kind}link", sep="\n", file=out)
         return result[len(origin):]
 
     def check(self, method, link, expected, body=None, headers=None):
@@ -26,13 +30,23 @@ class SignedLinks(ServerCase):
         self.assertEqual(status, expected, f"{method} {link.partition('?')[0]}")
         self.assertEqual(fields.get("Cache-Control"), "no-store")
         self.assertEqual(fields.get("Referrer-Policy"), "no-referrer")
+        if method in ("GET", "HEAD") and expected in (200, 206) and "serv-link=download." in link:
+            self.assertEqual(fields.get("Content-Disposition"), "attachment")
+            self.assertNotIn("Content-Encoding", fields)
         return data
 
+
+class SignedLinks(LinkCase):
     def test_signed_download_and_expiry(self):
         (self.site / "report file").write_bytes(b"report")
         link = self.issue("download", "/report%20file")
         self.assertEqual(self.check("GET", link, 200), b"report")
+        self.check("HEAD", link, 200, headers={"Accept-Encoding": "gzip"})
         self.assertEqual(self.check("GET", link, 206, headers={"Range": "bytes=2-"}), b"port")
+        self.check("GET", link.replace("/report", "/%72eport"), 403)
+        self.check("GET", link.replace("/report", "/another"), 403)
+        self.check("GET", link, 403, headers={"Host": "127.0.0.1:1234"})
+        self.check("HEAD", link, 403, headers={"Serv-Upload-ID": os.urandom(16).hex()})
         self.check("GET", link.partition("?")[0], 403)
         self.check("GET", link + "&extra", 403)
         self.check("GET", link, 403, headers={"Host": "other.example"})
@@ -48,6 +62,22 @@ class SignedLinks(ServerCase):
         self.assertIn("GET /report%20file HTTP", log)
         self.assertFalse("?" in log, "signed query leaked into log")
 
+    def test_regular_upload_keeps_name_and_existing_policy(self):
+        path = self.site / "fixed name.txt"
+        link = self.issue("upload", "/fixed%20name.txt")
+        self.check("POST", link, 403, b"cross-origin", {"Origin": "https://other.example"})
+        self.assertFalse(path.exists())
+        result = self.check("POST", link, 201, b"regular upload")
+        self.assertIn(b'"name":"fixed name.txt"', result)
+        self.check("POST", link, 400, b"replacement")
+        self.assertEqual(path.read_bytes(), b"regular upload")
+        self.check("GET", link, 403)
+        for name in ("/drop", "/redirect"):
+            self.check("GET", self.issue("download", name), 404)
+            self.check("GET", self.issue("upload", name), 404, headers={"Accept": "text/html"})
+        self.check("POST", self.issue("upload", "/redirect"), 404, b"redirected")
+        self.assertFalse((self.site / "redirect").exists())
+
     def test_signed_drop_and_progress(self):
         link = self.issue("upload", "/drop/reply.txt")
         page = self.check("GET", link, 200, headers={"Accept": "text/html"})
@@ -59,6 +89,8 @@ class SignedLinks(ServerCase):
         self.check("POST", link, 204, b"abc", {**progress, "Content-Range": "bytes 0-2/6"})
         self.check("HEAD", link, 204, headers=progress)
         self.check("HEAD", self.issue("upload", "/drop/reply.txt"), 404, headers=progress)
+        self.check("POST", self.issue("upload", "/drop/reply.txt"), 409, b"xyz",
+                   {**progress, "Content-Range": "bytes 3-5/6"})
         self.check("POST", link, 201, b"def", {**progress, "Content-Range": "bytes 3-5/6"})
         path = "/drop/reply_" + digest(b"abcdef") + ".txt"
         self.assertEqual((self.site / path[1:]).read_bytes(), b"abcdef")
@@ -77,6 +109,20 @@ class SignedLinks(ServerCase):
                 time.sleep(0.01)
             self.assertFalse(path.exists())
             self.check("GET", link, 404)
+
+
+class SignedReadOnly(LinkCase):
+    def test_signature_still_requires_auth_and_write_permission(self):
+        path = self.site / "read-only.txt"
+        path.write_bytes(b"private")
+        auth = {"Authorization": "Basic " + base64.b64encode(b"reader:fixture").decode()}
+        link = self.issue("download", "/read-only.txt")
+        self.check("GET", link, 401)
+        self.assertEqual(self.check("GET", link, 200, headers=auth), b"private")
+        write = self.issue("upload", "/read-only.txt")
+        self.check("GET", write, 405, headers={**auth, "Accept": "text/html"})
+        self.check("POST", write, 405, b"replacement", auth)
+        self.assertEqual(path.read_bytes(), b"private")
 
 
 if __name__ == "__main__":

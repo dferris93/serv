@@ -18,15 +18,32 @@ function finished(doc) {
   });
 }
 
+function dropFiles(doc, ...files) {
+  const transfer = new DataTransfer();
+  for (const file of files) transfer.items.add(file);
+  doc.getElementById("upload-zone").dispatchEvent(new DragEvent("drop", {dataTransfer: transfer}));
+}
+
 frame.addEventListener("load", async () => {
   const doc = frame.contentDocument;
   const report = {};
   try {
+    const input = doc.getElementById("upload-input");
+    if (location.search === "?overwrite") {
+      report.multiple = input.multiple;
+      const file = new File(["replacement"], "browser-replace");
+      dropFiles(doc, file, new File(["extra"], "browser-extra"));
+      report.rejected = doc.getElementById("upload-status").textContent;
+      const replaced = finished(doc);
+      dropFiles(doc, file);
+      report.replaced = await replaced;
+      return;
+    }
+
     const selection = new DataTransfer();
     for (const name of ["browser #1.txt", "browser 100%.txt"]) {
       selection.items.add(new File([name], name));
     }
-    const input = doc.getElementById("upload-input");
     input.files = selection.files;
     input.dispatchEvent(new Event("change"));
     report.selected = doc.getElementById("upload-status").textContent;
@@ -34,10 +51,8 @@ frame.addEventListener("load", async () => {
     doc.getElementById("upload-form").requestSubmit();
     report.submitted = await submitted;
 
-    const drop = new DataTransfer();
-    drop.items.add(new File(["drop"], "browser-drop"));
     const dropped = finished(doc);
-    doc.getElementById("upload-zone").dispatchEvent(new DragEvent("drop", {dataTransfer: drop}));
+    dropFiles(doc, new File(["drop"], "browser-drop"));
     const progress = doc.getElementById("upload-progress");
     report.progressStarted = !progress.hidden && progress.value === 0;
     report.dropped = await dropped;
@@ -59,21 +74,25 @@ frame.addEventListener("load", async () => {
       }
       return send(url, options);
     };
-    const resume = new DataTransfer();
-    resume.items.add(new File([new Uint8Array(4 * 1024 * 1024), "!"], "browser-resume"));
     const resumed = finished(doc);
-    doc.getElementById("upload-zone").dispatchEvent(new DragEvent("drop", {dataTransfer: resume}));
+    dropFiles(doc, new File([new Uint8Array(4 * 1024 * 1024), "!"], "browser-resume"));
     report.resumed = await resumed;
     frame.contentWindow.fetch = send;
 
-    const redirect = new DataTransfer();
-    redirect.items.add(new File(["redirect"], "browser-redirect"));
     const rejected = finished(doc);
-    doc.getElementById("upload-zone").dispatchEvent(new DragEvent("drop", {dataTransfer: redirect}));
+    dropFiles(doc, new File(["redirect"], "browser-redirect"));
     report.redirect = await rejected;
+
+    const loaded = new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
+    frame.src = "/drop/";
+    await loaded;
+    const writeOnly = finished(frame.contentDocument);
+    dropFiles(frame.contentDocument, new File(["submission"], "browser.txt"));
+    report.writeOnly = await writeOnly;
   } catch (error) {
     report.error = String(error);
+  } finally {
+    await fetch("/browser-result.json", {method: "POST", body: JSON.stringify(report)});
   }
-  await fetch("/browser-result.json", {method: "POST", body: JSON.stringify(report)});
 }, {once: true});
 </script>

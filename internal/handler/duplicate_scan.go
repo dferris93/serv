@@ -38,7 +38,7 @@ func (d dropFS) Open(name string) (fs.File, error) {
 	return d.dir.OpenFile(filepath.FromSlash(name), os.O_RDONLY|syscall.O_NONBLOCK, 0)
 }
 
-func (idx *duplicateIndex) contains(ctx context.Context, dir *os.Root, scope string, size int64, incoming io.ReaderAt, budget *scanBudget, visible func(string, os.FileInfo) bool) (bool, error) {
+func (idx *duplicateIndex) contains(ctx context.Context, dir *os.Root, scope string, size int64, incoming io.ReaderAt, budget *scanBudget, visible func(string, os.FileInfo) (bool, error)) (bool, error) {
 	if !idx.mu.TryLock() {
 		return false, errScanBusy
 	}
@@ -78,11 +78,17 @@ func (idx *duplicateIndex) contains(ctx context.Context, dir *os.Root, scope str
 			}
 			return nil
 		}
-		if visible != nil && !visible(name, info) {
-			if info.IsDir() {
-				return fs.SkipDir
+		if visible != nil {
+			ok, err := visible(name, info)
+			if err != nil {
+				return err
 			}
-			return nil
+			if !ok {
+				if info.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 		}
 		if info.IsDir() {
 			return nil

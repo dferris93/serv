@@ -12,8 +12,8 @@ from client import ServerCase, digest
 
 
 class LinkCase(ServerCase):
-    def issue(self, kind, path, ttl="1m"):
-        origin = f"http://127.0.0.1:{self.port}"
+    def issue(self, kind, path, ttl="1m", *, origin=None):
+        origin = origin or f"http://127.0.0.1:{self.port}"
         result = subprocess.check_output([
             os.environ["SERV_TEST_BIN"], "-linkkey", self.site / "link.key",
             "-linkttl", ttl, f"-{kind}link", origin + path,
@@ -30,6 +30,8 @@ class LinkCase(ServerCase):
         self.assertEqual(status, expected, f"{method} {link.partition('?')[0]}")
         self.assertEqual(fields.get("Cache-Control"), "no-store")
         self.assertEqual(fields.get("Referrer-Policy"), "no-referrer")
+        if method == "GET" and expected == 200 and "serv-link=upload." in link:
+            self.check_form_headers(fields)
         if method in ("GET", "HEAD") and expected in (200, 206) and "serv-link=download." in link:
             self.assertEqual(fields.get("Content-Disposition"), "attachment")
             self.assertNotIn("Content-Encoding", fields)
@@ -37,6 +39,13 @@ class LinkCase(ServerCase):
 
 
 class SignedLinks(LinkCase):
+    def test_proxy_must_preserve_signed_host_and_port(self):
+        (self.site / "proxy-file").write_bytes(b"report")
+        link = self.issue("download", "/proxy-file", origin="https://public.example:8443")
+        self.assertEqual(self.check("GET", link, 200, headers={"Host": "public.example:8443"}), b"report")
+        self.check("GET", link, 403, headers={"Host": "public.example"})
+        self.check("GET", link, 403, headers={"X-Forwarded-Host": "public.example:8443"})
+
     def test_signed_download_and_expiry(self):
         (self.site / "report file").write_bytes(b"report")
         link = self.issue("download", "/report%20file")
@@ -92,9 +101,36 @@ class SignedLinks(LinkCase):
         self.check("POST", self.issue("upload", "/drop/reply.txt"), 409, b"xyz",
                    {**progress, "Content-Range": "bytes 3-5/6"})
         self.check("POST", link, 201, b"def", {**progress, "Content-Range": "bytes 3-5/6"})
-        path = "/drop/reply_" + digest(b"abcdef") + ".txt"
+        link_id = digest(link.partition("?")[2].encode())[:32]
+        path = f"/drop/reply_{link_id}_{digest(b'abcdef')}.txt"
         self.assertEqual((self.site / path[1:]).read_bytes(), b"abcdef")
         self.check("GET", self.issue("download", path), 404)
+        self.check("POST", link, 400, b"abcdef")
+
+    def test_signed_drop_duplicates_are_local_to_one_link(self):
+        data = b"confidential submission"
+        names = set()
+        for stem in ("answer", "other", "answer"):
+            link = self.issue("upload", f"/drop/{stem}.txt")
+            link_id = digest(link.partition("?")[2].encode())[:32]
+            name = f"{stem}_{link_id}_{digest(data)}.txt"
+            result = self.check("POST", link, 201, data)
+            self.assertIn(f'"name":"{name}"'.encode(), result)
+            self.assertNotIn(b"serv-link=", result)
+            self.assertNotIn(name, names)
+            names.add(name)
+            self.check("POST", link, 400, data)
+            self.assertEqual((self.site / "drop" / name).read_bytes(), data)
+
+    def test_signed_resume_capacity(self):
+        link = self.issue("upload", "/reserved")
+        other = self.issue("upload", "/reserved")
+        for i in range(9):
+            headers = {"Serv-Upload-ID": f"{i:032x}", "Content-Range": "bytes 0-0/2"}
+            self.check("POST", link, 204 if i < 8 else 503, b"a", headers)
+        self.check("POST", other, 204, b"b", headers)
+        self.check("POST", other, 201, b"c", {**headers, "Content-Range": "bytes 1-1/2"})
+        self.assertEqual((self.site / "reserved").read_bytes(), b"bc")
 
     def test_signed_one_time_download(self):
         path = self.site / "once/data"

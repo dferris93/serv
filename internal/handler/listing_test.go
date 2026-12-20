@@ -52,6 +52,42 @@ func TestFilteredListingIncludesLateStoredName(t *testing.T) {
 	}
 }
 
+func TestListingFrameOptions(t *testing.T) {
+	root := t.TempDir()
+	h := newTestHandler(t, root)
+	h.UploadEnabled = true
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		want    string
+	}{
+		{"default", nil, "SAMEORIGIN"},
+		{"explicit", map[string]string{"X-Frame-Options": "DENY"}, "DENY"},
+		{"unrelated CSP", map[string]string{"Content-Security-Policy": "frame-src 'none'; report-uri /frame-ancestors"}, "SAMEORIGIN"},
+		{"report only", map[string]string{"Content-Security-Policy-Report-Only": "frame-ancestors 'none'"}, "SAMEORIGIN"},
+		{"explicit CSP", map[string]string{"Content-Security-Policy": "base-uri 'none'; FRAME-ANCESTORS https://example.org"}, ""},
+		{"multiple policies", map[string]string{"Content-Security-Policy": "base-uri 'none', frame-ancestors 'self'"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.Headers = tc.headers
+			for _, method := range []string{http.MethodGet, http.MethodHead} {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest(method, "/", nil))
+				fields := w.Result().Header
+				if w.Code != http.StatusOK || fields.Get("X-Frame-Options") != tc.want ||
+					fields.Get("Content-Security-Policy") != tc.headers["Content-Security-Policy"] {
+					t.Fatalf("%s listing: HTTP %d with headers %v", method, w.Code, fields)
+				}
+			}
+		})
+	}
+	h.Headers = nil
+	reviewWrite(t, filepath.Join(root, "index.html"), "<p>index</p>")
+	if w := reviewGet(h, "/"); w.Code != http.StatusOK || w.Result().Header.Get("X-Frame-Options") != "" {
+		t.Fatalf("static index: HTTP %d with headers %v", w.Code, w.Header())
+	}
+}
+
 func TestUploadFormSubmission(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -81,6 +117,7 @@ func TestUploadFormSubmission(t *testing.T) {
 		{"second upload starts before refresh", false, true, "pending", []string{"first"}},
 		{"drop progress while sending", false, false, "progress", []string{"large file"}},
 		{"empty upload", false, false, "empty", []string{"empty"}},
+		{"unlimited POST above resume limit", false, false, "resume-fallback", []string{"large"}},
 		{"create only", false, false, "raw", []string{"Report", "report"}},
 		{"one-time duplicate basenames", true, true, "raw", []string{"a", "a"}},
 	} {
@@ -88,6 +125,7 @@ func TestUploadFormSubmission(t *testing.T) {
 			root := t.TempDir()
 			h := newTestHandler(t, root)
 			h.UploadEnabled = true
+			h.Resume = tc.mode == "resume-fallback"
 			h.UploadOverwrite = tc.overwrite
 			if tc.oneTime {
 				h.OneTimeUploadDirs = []string{root}

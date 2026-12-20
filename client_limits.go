@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"serv/internal/security"
 )
 
 type clientLimits struct {
@@ -27,20 +29,13 @@ func newClientLimits(maxConnections int, bandwidth int64) *clientLimits {
 	}
 }
 
-// Always use the socket peer, even if the log uses forwarded addresses.
-// Group unrecognized peers under one key rather than bypassing a limit.
-func peerIP(remote string) netip.Addr {
-	addr, _ := netip.ParseAddrPort(remote)
-	return addr.Addr().Unmap()
-}
-
 // acquire counts actual connections, including TLS handshakes and idle
 // keep-alives. Multiple HTTP streams on one connection share a slot.
 func (l *clientLimits) acquire(remote net.Addr) (release func(), ok bool) {
 	if l.maxConnections == 0 {
 		return func() {}, true
 	}
-	ip := peerIP(remote.String())
+	ip := security.SocketPeer(remote.String())
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.connections[ip] >= l.maxConnections {
@@ -109,7 +104,7 @@ func (l *clientLimits) limitBandwidth(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := peerIP(r.RemoteAddr)
+		ip := security.SocketPeer(r.RemoteAddr)
 		l.mu.Lock()
 		p := l.transfers[ip]
 		if p == nil {

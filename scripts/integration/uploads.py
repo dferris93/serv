@@ -20,6 +20,19 @@ UPLOADS = "/uploads/"
 
 
 class Uploads(ServerCase):
+    def test_allowed_hosts_for_reads_and_uploads(self):
+        url = UPLOADS + "proxied.txt"
+        bad = {"Host": "unknown.example", "X-Forwarded-Host": "files.example", "Forwarded": "host=files.example"}
+        self.request("POST", url, 421, b"denied", bad)
+        self.assertFalse((self.site / "uploads/proxied.txt").exists())
+        self.request("POST", url, 201, b"proxied", {"Host": "files.example:8443", "Origin": "https://files.example:8443"})
+        for host in ("files.example", "ALIAS.EXAMPLE.", "localhost", f"127.0.0.1:{self.port}"):
+            self.assertEqual(self.request("GET", url, 200, headers={"Host": host})[1], b"proxied")
+        self.request("HEAD", url, 421, headers=bad)
+        headers, body = self.request("GET", url, 421, headers=bad)
+        self.assertNotIn(b"proxied", body)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+
     def test_existing_file_needs_overwrite(self):
         url = UPLOADS + "keep.txt"
         self.request("POST", url, 201, b"first")
@@ -270,11 +283,14 @@ class BeforeRestart(ServerCase):
         last = {**RESTART, "Content-Range": "bytes 1-1/2"}
         # Negative limits select the 100 MiB default even for small chunks.
         self.request("POST", url(0), 413, b"a", {**first, "Content-Range": f"bytes 0-0/{100 * MIB + 1}"})
-        for i in range(64):
+        for i in range(8):
             self.request("POST", url(i), 204, b"a", first)
-        self.request("POST", url(64), 503, b"a", first)
+        fields, _ = self.request("POST", url(8), 503, b"a", first)
+        self.assertIn("Retry-After", fields)
+        self.request("POST", url(8) + "?serv-link=fake", 503, b"a",
+                     {**first, "Host": "localhost", "Authorization": "Basic dTpw", "X-Forwarded-For": "192.0.2.1"})
         self.request("POST", url(1), 201, b"b", last)
-        self.request("POST", url(64), 204, b"a", first)
+        self.request("POST", url(8), 204, b"a", first)
         self.request("HEAD", url(0), 204, headers=RESTART)
         self.assertEqual([p.name for p in (self.site / "uploads").glob("session-*")], ["session-1"])
 
@@ -326,6 +342,7 @@ class BrowserCase(ServerCase):
 
 class Browser(BrowserCase):
     def test_live_file_picker_drop_and_redirect(self):
+        self.check_form_headers(self.request("GET", UPLOADS, 200)[0])
         self.assertEqual(self.run_browser("ordinary"), {
             "selected": "2 file(s) selected.", "submitted": "Uploaded 2, failed 0.",
             "dropped": "Uploaded 1, failed 0.", "progressStarted": True, "progressFinished": True,

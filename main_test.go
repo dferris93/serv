@@ -18,6 +18,24 @@ func newTestLogger() (*log.Logger, *bytes.Buffer) {
 	return log.New(&buf, "", 0), &buf
 }
 
+func TestListenNetworks(t *testing.T) {
+	for _, tc := range []struct{ host, address, tcp, udp string }{
+		{"127.0.0.1", "127.0.0.1:80", "tcp4", "udp4"},
+		{"0.0.0.0", "0.0.0.0:80", "tcp4", "udp4"},
+		{"::", "[::]:80", "tcp6", "udp6"},
+		{"[::1]", "[::1]:80", "tcp6", "udp6"},
+		{"fe80::1%eth0", "[fe80::1%eth0]:80", "tcp6", "udp6"},
+		{"::ffff:127.0.0.1", "[::ffff:127.0.0.1]:80", "tcp4", "udp4"},
+		{"localhost", "localhost:80", "tcp", "udp"},
+		{"*", ":80", "tcp", "udp"},
+	} {
+		addr, tcp, udp := listenNetworks(tc.host, 80)
+		if addr != tc.address || tcp != tc.tcp || udp != tc.udp {
+			t.Errorf("-ip %s: got %s %s %s, want %s %s %s", tc.host, addr, tcp, udp, tc.address, tc.tcp, tc.udp)
+		}
+	}
+}
+
 func TestResolveCredentialValueEnv(t *testing.T) {
 	t.Setenv("SERV_TEST_USER", "env-user")
 

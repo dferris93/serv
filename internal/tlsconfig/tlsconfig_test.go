@@ -13,20 +13,14 @@ import (
 	"time"
 )
 
-func writeSelfSignedCert(t *testing.T, dir string) (string, string, []byte) {
+func selfSignedCertPEM(t *testing.T, key *rsa.PrivateKey, usage x509.ExtKeyUsage, expiry time.Time) []byte {
 	t.Helper()
-
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1),
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
+		NotBefore:    expiry.Add(-2 * time.Hour),
+		NotAfter:     expiry,
 		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{usage},
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
@@ -34,7 +28,17 @@ func writeSelfSignedCert(t *testing.T, dir string) (string, string, []byte) {
 		t.Fatalf("create cert: %v", err)
 	}
 
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func writeSelfSignedCert(t *testing.T, dir string) (string, string, []byte) {
+	t.Helper()
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	certPEM := selfSignedCertPEM(t, key, x509.ExtKeyUsageServerAuth, time.Now().Add(time.Hour))
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 
 	certPath := filepath.Join(dir, "server.crt")

@@ -53,9 +53,12 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 		return
 	}
 	if result := security.CheckResolvedAuth(ctx, filepath.ToSlash(rel)); result != nil {
-		writeRequestError(rw, result.Auth, result.Public, result.Status)
+		writeCheckError(rw, result)
 		return
 	}
+	// Later publication checks and comparisons with other drop entries are
+	// internal policy probes, not new attempts to sign in.
+	ctx.AuthFailures = nil
 	if r.Method == http.MethodGet {
 		if target.FileName == "" {
 			http.NotFound(rw, r)
@@ -110,8 +113,8 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 			http.Error(rw, "invalid upload range", http.StatusBadRequest)
 			return
 		}
-		if h.UploadMaxBytes > 0 && chunk.total > h.UploadMaxBytes {
-			h.writeSingleUploadResult(rw, uploadWriteFailure(target.FileName, &http.MaxBytesError{Limit: h.UploadMaxBytes}))
+		if limit := h.resumeMaxBytes(); chunk.total > limit {
+			h.writeSingleUploadResult(rw, uploadWriteFailure(target.FileName, &http.MaxBytesError{Limit: limit}))
 			return
 		}
 	}
@@ -216,8 +219,8 @@ func (h *Handler) snapshotUpload(ctx context.Context, dir *os.Root, target *uplo
 	if !sameVersion(version.info, opened.info) || !sameChangeTime(version.info, opened.info) {
 		return nil, target.destinationChanged()
 	}
-	if target.request != nil && security.CheckResolvedAuth(target.request, opened.resolvedRel) != nil {
-		return nil, os.ErrPermission
+	if err := target.recheckAuth(opened.resolvedRel); err != nil {
+		return nil, err
 	}
 	limit := h.UploadMaxBytes
 	if limit <= 0 {
@@ -432,8 +435,8 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 	if err != nil {
 		return uploadFileResult{Name: originalName, Status: "error", Message: "upload failed"}
 	}
-	// The directory inode is shared by every serv instance using this drop.
-	// Hold its claim through publication so a second instance sees the new digest.
+	// Pin and claim the outermost drop through publication, including when
+	// another serv instance shares the directory.
 	drop, err := h.Root.OpenRoot(scope)
 	if err != nil {
 		return uploadFileResult{Name: originalName, Status: "error", Message: "upload failed"}
@@ -444,15 +447,22 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 		return uploadFileResult{Name: originalName, Status: "error", Message: "upload failed"}
 	}
 	defer claim.Close()
-	if err := claimFile(claim); err != nil {
+	if err := claimDrop(claim, h.LinkKey != nil); err != nil {
 		return uploadFileResult{Name: originalName, Status: "error", Message: errScanBusy.Error(), HTTPStatus: http.StatusServiceUnavailable}
 	}
 	target.scanRoot, err = claim.Stat()
 	if err != nil {
 		return uploadFileResult{Name: originalName, Status: "error", Message: "upload failed"}
 	}
+	if h.LinkKey != nil {
+		// ServeHTTP verified the exact query and destination. The same link
+		// and content always produce the same name, so no-clobber publication
+		// rejects retries without inspecting another submitter's files.
+		link := sha256.Sum256([]byte(target.request.Req.URL.RawQuery))
+		return h.publishDrop(ctx, target, originalName, hex.EncodeToString(link[:16])+"_"+hash, temp)
+	}
 	budget := scanBudget{limit: max(coldScanBytes, size)}
-	visible := func(name string, info os.FileInfo) bool {
+	visible := func(name string, info os.FileInfo) (bool, error) {
 		rel := path.Join(filepath.ToSlash(scope), name)
 		if rel == "." {
 			rel = ""
@@ -460,26 +470,31 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 		// An upload into a write-only directory must not expose the presence
 		// of protected content through the outcome of a duplicate check.
 		if info.Mode().IsRegular() && info.Sys().(*syscall.Stat_t).Nlink != 1 {
-			return false
+			return false, nil
 		}
 		full, resolved, aliases, err := h.resolveTransferPath(rel)
 		if err != nil || !h.isOneTimeUploadDir(full) || h.checkReadACLs(ctx, rel, resolved, aliases, info) != nil {
-			return false
+			return false, nil
 		}
 		current, err := h.LstatResolved(resolved)
 		if err != nil || !os.SameFile(info, current) {
-			return false
+			return false, nil
 		}
 		if target.request != nil {
 			auth := *target.request
 			auth.RelPath = rel
-			if security.CheckResolvedAuth(&auth, resolved) != nil {
+			if result := security.CheckResolvedAuth(&auth, resolved); result != nil {
+				// A busy verifier cannot establish invisibility. Retry the
+				// entire scan instead of silently missing a duplicate.
+				if result.RetryAfter > 0 {
+					return false, errScanBusy
+				}
 				// A nested .htaccess may grant the uploader access to the
 				// destination under a parent with different credentials.
-				return info.IsDir() && pathWithinDir(full, target.TargetDir, true)
+				return info.IsDir() && pathWithinDir(full, target.TargetDir, true), nil
 			}
 		}
-		return true
+		return true, nil
 	}
 	if exists, err := h.duplicates.contains(ctx, drop, scope, size, temp, &budget, visible); err != nil {
 		if errors.Is(err, errScanBusy) {
@@ -490,7 +505,11 @@ func (h *Handler) storeOneTimeUploadedContent(ctx context.Context, target *uploa
 		return uploadFileResult{Name: originalName, Status: "error", Message: "upload failed"}
 	}
 
-	finalName := oneTimeUploadFilename(originalName, hash)
+	return h.publishDrop(ctx, target, originalName, hash, temp)
+}
+
+func (h *Handler) publishDrop(ctx context.Context, target *uploadTarget, originalName, suffix string, temp *os.File) uploadFileResult {
+	finalName := oneTimeUploadFilename(originalName, suffix)
 	finalRelPath := finalName
 	if target.RelDir != "" {
 		finalRelPath = path.Join(target.RelDir, finalName)
@@ -531,14 +550,14 @@ func (h *Handler) oneTimeUploadScopeDir(targetDir string) string {
 	return scope
 }
 
-func oneTimeUploadFilename(name string, hash string) string {
+func oneTimeUploadFilename(name string, suffix string) string {
 	ext := path.Ext(name)
 	base := strings.TrimSuffix(name, ext)
 	if base == "" {
 		base = name
 		ext = ""
 	}
-	return base + "_" + hash + ext
+	return base + "_" + suffix + ext
 }
 
 var errUploadPublished = errors.New("file published but completion could not be confirmed")
@@ -561,6 +580,9 @@ func uploadWriteFailure(name string, err error) uploadFileResult {
 		result.HTTPStatus = http.StatusInternalServerError
 	case errors.Is(err, errDestinationBusy):
 		result.Message = errDestinationBusy.Error()
+		result.HTTPStatus = http.StatusServiceUnavailable
+	case errors.Is(err, security.ErrAuthBusy):
+		result.Message = security.ErrAuthBusy.Error()
 		result.HTTPStatus = http.StatusServiceUnavailable
 	case errors.Is(err, errPreconditionFailed):
 		result.Message = errPreconditionFailed.Error()

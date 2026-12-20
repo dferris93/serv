@@ -205,6 +205,7 @@ type responsePolicy struct {
 	encoding      string
 	streamEncoded bool
 	configured    map[string]string
+	generatedHTML bool
 	private       bool
 	signed        bool
 	attachment    bool
@@ -212,6 +213,23 @@ type responsePolicy struct {
 }
 
 func (w *responsePolicy) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *responsePolicy) configurePage(headers map[string]string) {
+	w.configured = headers
+	w.generatedHTML = true
+}
+
+// A CSP field can contain multiple comma-separated policies. Only an
+// enforced frame-ancestors directive replaces the default framing policy.
+func hasFrameAncestors(csp string) bool {
+	for _, directive := range strings.FieldsFunc(csp, func(r rune) bool { return r == ';' || r == ',' }) {
+		fields := strings.Fields(directive)
+		if len(fields) > 0 && strings.EqualFold(fields[0], "frame-ancestors") {
+			return true
+		}
+	}
+	return false
+}
 
 func (w *responsePolicy) WriteHeader(status int) {
 	if w.committed {
@@ -233,6 +251,9 @@ func (w *responsePolicy) WriteHeader(status int) {
 			default:
 				header.Set(k, v)
 			}
+		}
+		if w.generatedHTML && header.Get("X-Frame-Options") == "" && !hasFrameAncestors(header.Get("Content-Security-Policy")) {
+			header.Set("X-Frame-Options", "SAMEORIGIN")
 		}
 	}
 	if w.varyEncoding && !hasDirective(strings.Join(header.Values("Vary"), ","), "*", "Accept-Encoding") {

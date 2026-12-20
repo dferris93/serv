@@ -17,7 +17,11 @@ make
 
 Open `http://127.0.0.1:8889/` to view the example site. Running `./serv` with no flags serves the current directory on that same loopback address. To listen on all IPv4 interfaces and log requests to a file, run `./serv -dir "$HOME/public_html" -ip 0.0.0.0 -port 8080 -log "$HOME/access_log"`.
 
-`make install` installs the binary and manual under `/usr/local` by default. Set `PREFIX` to choose another prefix. GitHub Actions runs unit and integration tests before packaging. Branch builds produce snapshots and tags matching `v*` publish Linux x86_64 and arm64 binaries, DEBs and RPMs.
+Earlier versions could accept both IPv4 and IPv6 connections with either wildcard address. Now `-ip 0.0.0.0` accepts only IPv4 and `-ip ::` accepts only IPv6, for both TCP and QUIC. To listen on all interfaces of both families where the OS supports it, use `-ip '*'`. Quote the asterisk to prevent shell expansion.
+
+`make install` installs the binary and manual under `/usr/local` by default. Set `PREFIX` to choose another prefix.
+
+GitHub Actions runs unit and integration tests before packaging. Pull requests, branch builds and manual runs (even on a tag) build snapshots with read-only access to repository contents. Only a push that creates or moves a `v*` tag grants the release job write access to publish Linux x86_64 and arm64 binaries, DEBs and RPMs.
 
 ## Usage
 
@@ -27,8 +31,9 @@ Run `./serv [options]` or `./serv -h` for help. Use `-dir` to select the serving
 | --- | --- |
 | `-dir PATH` | Serve this directory. Defaults to the current directory. |
 | `-compress` | Negotiate Zstandard (`zstd`) or gzip for public text files. Range requests and private transfers keep their original bytes. |
-| `-ip ADDRESS` | Listen on this address. Defaults to `127.0.0.1`. IPv6 literals are supported. |
-| `-port N` | Listen on this TCP port and, with `-http3`, the same UDP port. Defaults to `8889`. |
+| `-ip ADDRESS` | Listen on one IP address or hostname. Defaults to `127.0.0.1`. Use `0.0.0.0` for all IPv4 interfaces, `::` for all IPv6 interfaces or `'*'` for both where supported. |
+| `-host NAME` | Allow an additional HTTP hostname. Supply one ASCII name without a port or wildcard. Repeat for additional names. |
+| `-port N` | Listen on this TCP port and, with `-http3`, the same UDP port. Defaults to `8889`. Use `0` to let the OS choose a port. |
 | `-transfertimeout DURATION` | Set the inactivity timeout for body reads and response writes. The default is `30s`. Use `1m` for one minute or `0` to disable it. |
 | `-bandwidth N` | Limit the combined upload and download body bytes per second for each peer IP. Defaults to `0` for unlimited. |
 | `-maxconnections N` | Limit simultaneous connections per peer IP, including idle connections. Defaults to `0` for unlimited. |
@@ -52,11 +57,11 @@ Run `./serv [options]` or `./serv -h` for help. Use `-dir` to select the serving
 | `-allowdotfiles` | Permit dotfiles subject to the protected-file and filter rules below. |
 | `-insecure` | Permit external symlink targets and eligible same-directory hardlinks. The access rules below still apply. |
 | `-filter GLOB` | Hide matching entries and block matching routes and uploads. Repeat for additional patterns. |
-| `-header 'NAME: VALUE'` | Set a successful file or listing response header, including on HTTP 304. serv owns framing and file validators. Repeat for additional fields. |
+| `-header 'NAME: VALUE'` | Set a header on successful file responses, directory listings and signed upload forms, including HTTP 304 responses. Repeat for additional fields. |
 | `-redirect 'FROM:TO'` | Return HTTP 302 for an exact URL path after access checks. The destination may be a path or an absolute URL. Repeat for additional paths. |
 | `-upload` | Enable raw filename POSTs and the upload form on directory listings. |
-| `-resume` | Enable resumable raw POSTs and automatic browser chunk retries where uploads are allowed. |
-| `-uploadmaxmb N` | Maximum size per uploaded file in MiB. Defaults to 100. Zero allows unlimited incoming bytes. Negative values select the default. |
+| `-resume` | Enable [resumable uploads](#resumable-uploads) and automatic browser chunk retries where uploads are allowed. |
+| `-uploadmaxmb N` | Maximum size per uploaded file in MiB. Defaults to 100. Zero allows unlimited single POSTs and resumable files up to 1 GiB. Negative values select the default. |
 | `-uploadoverwrite` | Allow ordinary uploads to replace existing regular files. Use with `-upload`. |
 | `-otd DIR` | Delete a file after one successful full GET. Repeat for additional directories. |
 | `-otu DIR` | Accept uploads, hide directory contents and block downloads in this directory. Repeat for additional directories. |
@@ -64,6 +69,16 @@ Run `./serv [options]` or `./serv -h` for help. Use `-dir` to select the serving
 Both one-time options require existing directories inside the serving tree. Relative paths start at the served root. Download and upload scopes must be disjoint.
 
 ## Examples
+
+* Serve behind a reverse proxy that preserves the public `Host` header
+
+```sh
+./serv -dir public -host files.example.org -host archive.example.org
+```
+
+By default, serv accepts requests for the connection's local IP address, the hostname supplied to `-ip`, and `localhost` on loopback. Even on wildcard listeners, other hostnames receive HTTP 421 unless listed with `-host`. This helps prevent DNS rebinding. If clients already use a public hostname, add it when upgrading. Configure the proxy to preserve `Host` and restrict which names it routes to serv. Forwarded host headers are ignored.
+
+Hostnames match case-insensitively with an optional trailing dot. Ordinary requests can omit the port or specify any port from 1 to 65535, so a proxy can use a different public port. [Expiring links](#expiring-links) check the signed host and port independently and need no `-host` option.
 
 * Serve over HTTPS using a certificate and matching key stored outside the served directory. The example creates a local, self-signed test certificate.
 
@@ -90,7 +105,7 @@ Allow both TCP and UDP on the chosen port. If either bind fails, serv exits. The
 
 After your certificate manager replaces both files at their configured paths, run `kill -HUP "$serv_pid"` with the PID of the HTTPS server. Keep keys and renewal files outside the served tree. Check stderr for `TLS certificate reloaded` or an error. New full handshakes use the replacement pair. Active connections and transfers continue uninterrupted.
 
-serv checks that the key matches, the supplied chain is in order, and its certificates are currently valid for server authentication. On failure, the previous pair stays active. Verify the hostname and client trust separately. Restart to change the `-cacert` trust bundle.
+At startup and on SIGHUP, serv checks that the key matches, each certificate is currently valid for server authentication, and each issuer in the supplied chain signed the preceding certificate. A failed check stops startup. A failed reload keeps the previous pair active. Verify the hostname and client trust separately. Restart to change the `-cacert` trust bundle.
 
 * Generate a bcrypt hash and use it for Basic Auth
 
@@ -116,6 +131,10 @@ users="$(mktemp)" &&
 ```
 
 Enter Alice's password first, then Bob's. The JSON object must have at least one entry. Names are unique and case-sensitive. They cannot be empty or contain a colon, control characters or surrounding whitespace. Restart serv after changing the file.
+
+Basic Auth limits apply to global and `.htaccess` credentials across all connections and streams. After eight failed attempts from one socket peer IP in a 30-second window, serv returns HTTP 429 for further credentials from that IP for five seconds. Requests without credentials still receive the usual 401 challenge. serv tracks up to 4,096 recently failing IPs. Clients behind a NAT or proxy share the same limit, even with `-trustproxyheaders`. Configure per-client throttling at the trusted proxy.
+
+The process permits as many simultaneous bcrypt checks as its startup `GOMAXPROCS`, with a minimum of two and a maximum of eight. When all slots are in use, a new check returns HTTP 503. For both 429 and 503, wait the number of seconds in `Retry-After` before retrying.
 
 * Use HTTP Basic Auth with environment variables
 ```
@@ -160,9 +179,9 @@ One-time consumption requires a Linux read lease. The service account normally o
 mkdir -p /path/to/served/drop
 ./serv -dir /path/to/served -otu drop
 ```
-Directories configured with `-otu` show the upload UI, hide all entries, block direct file downloads, and store uploads as `name_<sha256>.ext` (or `name_<sha256>` when there is no extension). A submission with the same bytes as an eligible existing file is rejected.
+Directories configured with `-otu` show the upload UI, hide all entries and block direct file downloads. On an unsigned listener, serv stores uploads as `name_<sha256>.ext` (or `name_<sha256>` when there is no extension) and rejects a submission with the same bytes as an eligible existing file. This can reveal whether a known document is present. For confidential submissions, use a separate [signed upload link](#expiring-links) for each submitter and keep that drop off unsigned listeners.
 
-Duplicate checks compare the submitted bytes against eligible, same-size files in the drop directory. Protected files and subtrees the submitter cannot access are excluded. If a previous comparison found a differing byte, serv checks that byte again to avoid a full comparison. Across a request, full comparisons have a budget of 4 MiB or the size of the submitted file, whichever is greater, plus one byte per candidate checked at a remembered offset. If more work is needed or another scan is running, serv returns HTTP 503 with `Retry-After: 1`. Retry that file after the indicated delay.
+Unsigned duplicate checks compare the submitted bytes against eligible, same-size files in the drop directory. Protected files and subtrees the submitter cannot access are excluded. If a previous comparison found a differing byte, serv checks that byte again to avoid a full comparison. Across a request, full comparisons have a budget of 4 MiB or the size of the submitted file, whichever is greater, plus one byte per candidate checked at a remembered offset. If more work is needed or another scan is running, serv returns HTTP 503 with `Retry-After: 1`. Retry that file after the indicated delay.
 
 One-time transfers use filesystem locks so separate serv processes sharing a directory can coordinate. The filesystem must support advisory locking on the download file or upload directory.
 
@@ -178,10 +197,12 @@ curl --cacert tls/server-ca.pem --cert tls/client-chain.pem --key tls/client.key
 
 The client verifies the server against `server-ca.pem`. The server verifies the client against `client-ca.pem`. Both roles can use the same CA. Basic auth can also be enabled on this listener.
 
-* Setting Headers
+* Prevent framing and MIME type sniffing
+```sh
+./serv -header "Content-Security-Policy: frame-ancestors 'none'" -header 'X-Content-Type-Options: nosniff'
 ```
-./serv -header 'X-Test-Header:Value' -header 'X-Another-Header:Value2' 
-```
+
+Generated listings and signed upload forms default to `X-Frame-Options: SAMEORIGIN`. To change who can embed these pages, set `X-Frame-Options` or the `frame-ancestors` directive in `Content-Security-Policy`. The default does not apply to files such as `index.html`. Upload forms use inline JavaScript and same-origin requests, so a policy blocking either will disable browser uploads. Signed responses always keep `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
 
 * IP ACLs
 ```
@@ -241,7 +262,11 @@ In another terminal, sign each URL with the same key. Replace the loopback addre
 ./serv -linkkey links.key -linkttl 2h -uploadlink http://127.0.0.1:8889/drop/reply.pdf
 ```
 
-Open an upload link in a browser to select one file, or use `curl --data-binary @local.pdf "$UPLOAD_URL"`. The link chooses the destination name, even when the local file has another name. A write-only drop still adds its SHA-256 suffix. A signed download returns an attachment. Links require a file path without a query, fragment or credentials. Directories and redirect routes are unavailable.
+Open an upload link in a browser to select one file, or use `curl --data-binary @local.pdf "$UPLOAD_URL"`. The link chooses the destination name, even when the local file has another name. A signed download returns an attachment. Links require a file path without a query, fragment or credentials. Directories and redirect routes are unavailable.
+
+With `-linkkey` and `-otu`, serv stores each submission as `name_<link-id>_<sha256>.ext`. The link ID is the first 32 hexadecimal digits of the SHA-256 digest of the verified query. The final digest covers the uploaded bytes. Allow 98 extra bytes in the filename for the digests and separators, 33 more than in previous versions.
+
+Submitting the same bytes through the same link returns HTTP 400 while that file remains in place. Separately issued links can submit identical content even to the same destination. Signed uploads skip the directory-wide duplicate scan.
 
 Links remain reusable until expiry, subject to normal access, overwrite and one-time transfer rules. Signing an upload does not enable writes on its own. Each request, including each resumable chunk, must start before expiry. Use the original link to resume. In-flight transfers can finish after expiry. Rotating the key and restarting serv invalidates outstanding links.
 
@@ -259,6 +284,7 @@ Treat the entire URL as a secret. The signature covers the host, non-default por
 * By default serv will not allow access to dot files (use `-allowdotfiles` to allow them)
 * An invalid `.htaccess` entry blocks access to its subtree. To share a credential file with a symlink, name the target `.htaccess` as well. These names are reserved even with `-insecure` or `-allowdotfiles`.
 * Requests for `.htaccess` or configured TLS cert/key/CA files return 404 (including `.htaccess` parse errors). These files are never listed or served, even if they live in the served tree or are symlinked or hardlinked into it.
+* serv returns HTTP 414 if the decoded URL path exceeds 4,096 bytes or 128 nonempty components. These limits apply before cleaning `.` and `..` and include the slashes in the byte count. The query string is excluded. The offline link issuer applies the same limits.
 * Directory URLs redirect to the trailing-slash form and serve an accessible `index.html` when present. Otherwise, they show a filtered listing with directories first. Write-only drops show the upload form.
 * `-filter` patterns also block direct access by URL (404).
 * Filters match literal spaces and Go glob escapes. For compatibility, serv also checks the pattern with surrounding whitespace removed and backslashes treated as directory separators.
@@ -278,11 +304,11 @@ Treat the entire URL as a secret. The signature covers the host, non-default por
 * Same-origin browser uploads and command-line uploads work as usual. Browser POSTs identified as cross-origin return HTTP 403 before serv reads the upload body.
 * Unsupported HTTP content encodings and MIME transfer encodings return HTTP 415. Ambiguous or malformed content types return HTTP 400. The browser uploader stops on redirects.
 * A regular upload directory publishes HTML and JavaScript under the site's origin. Give upload access there to trusted publishers. Use `-otu` for people who should only submit files.
-* `-otu` directories store uploads with a SHA-256 suffix and reject duplicate file content, even when `-uploadoverwrite` is set.
+* `-otu` directories reject duplicates across the drop for unsigned uploads or per link for signed uploads, even when `-uploadoverwrite` is set.
 * `.htaccess` uploads are always blocked.
 * Overwrites accept existing regular files and preserve their owner, group, and ordinary permission bits. Linux also preserves the POSIX access ACL. Treat the replacement as a new file for other extended attributes and special permission bits. Before retiring the recovery entry, serv verifies the public filename and its parent directory again after syncing them.
 * Replacing an existing file requires the same Linux read-lease support as one-time consumption. If a local process has the destination open for writing, close it before retrying the upload. Creating a new file does not require a lease.
-* Before an overwrite, serv hashes the existing file when it learns the name, then verifies those bytes again before publishing. The size of the existing file to verify is limited to `-uploadmaxmb` (100 MiB by default). With `-uploadmaxmb 0`, incoming data is unlimited and the existing-file verification limit is 100 MiB. Exceeding the limit returns HTTP 413 before publication. To replace a larger existing file, set an explicit limit that covers it.
+* Before an overwrite, serv hashes the existing file when it learns the name, then verifies those bytes again before publishing. The size of the existing file to verify is limited to `-uploadmaxmb` (100 MiB by default). With `-uploadmaxmb 0`, the existing-file verification limit is 100 MiB. Exceeding the limit returns HTTP 413 before publication. To replace a larger existing file, set an explicit limit that covers it.
 * If an upload reports that publication could not be confirmed, check the destination and the access log before retrying. The log identifies the private staging or holding path when serv retains a recovery copy.
 * The configured access log and file-based credential sources receive the same path and inode protection as TLS files. serv rejects an access log that shares an inode with a configured TLS or credential file and suppresses diagnostics directed into such a file. Use a dedicated, single-link file outside upload staging and recovery directories for the log. When a service manager opens a regular log file without truncating it and passes it as stdout or stderr, serv appends its records.
 * Uploads become visible only after the entire file has been written. Names beginning with `.serv-upload-` are reserved for temporary uploads and are never served, even with `-allowdotfiles`.
@@ -304,7 +330,11 @@ curl -i -H "$id" -H 'Content-Range: bytes 3-5/6' --data-binary def "$url"
 
 A partial POST or HEAD returns HTTP 204 and `Serv-Upload-Offset`, the first byte of the next chunk. An interrupted chunk must be sent again from that offset. `Serv-Upload-Received` may include bytes still in flight. Wait for `Serv-Upload-Active: 1` to disappear before continuing. Overlapping chunks or changed totals return HTTP 409. Only the final HTTP 201 confirms storage. If that response is lost and HEAD returns 404, check the destination before restarting.
 
-Send all requests to one serv process. It holds at most 64 incomplete files in private temporary storage. Idle sessions disappear after 15 minutes or on restart. Allow temporary disk space for assembly in addition to the normal upload staging space.
+Send all requests to one serv process. It allows **8 resumable uploads per uploader and 64 in total**. To identify each uploader, serv uses the authenticated username, signed upload link, verified client certificate or socket peer IP, in that order. Anonymous users behind a proxy share its IP quota. Forwarded headers only affect logging.
+
+Each session reserves the declared file size rounded up to a whole MiB, starting with the first chunk. The default budgets are **256 MiB per uploader and 2 GiB per process**. Setting `-uploadmaxmb` above 256 raises the uploader budget to that size and the process budget to eight times that size. With `-uploadmaxmb 0`, the budgets are 1 GiB and 8 GiB. The browser uses one ordinary POST for files larger than 1 GiB in this mode. Set an explicit larger limit to resume those files.
+
+An oversized file returns HTTP 413. When capacity runs out, new sessions return HTTP 503 with `Retry-After`. Existing uploads can continue. Sessions release their reservations on completion, terminal failure, restart or after 15 idle minutes. Use filesystem quotas for temporary and published storage. Allow additional space for ordinary writes and final staging.
 
 ## Transfer limits
 

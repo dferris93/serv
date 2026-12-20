@@ -2,8 +2,10 @@ package tlsconfig
 
 import (
 	"bytes"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,6 +14,47 @@ import (
 
 	"serv/internal/security"
 )
+
+func TestConfigureAndReloadRejectInvalidCertificates(t *testing.T) {
+	cert, key, leaf := writeSelfSignedCert(t, t.TempDir())
+	cfg, err := Configure("", cert, key, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := &cfg.Certificates[0]
+	reload := EnableReload(cfg, cert, key, new(security.InputHistory))
+	signer := original.PrivateKey.(*rsa.PrivateKey)
+	_, _, unrelated := writeSelfSignedCert(t, t.TempDir())
+	now := time.Now()
+	for _, tc := range []struct {
+		name string
+		cert []byte
+		want string
+	}{
+		{"wrong issuer", append(leaf, unrelated...), "certificate 2 does not sign the previous certificate"},
+		{"expired leaf", selfSignedCertPEM(t, signer, x509.ExtKeyUsageServerAuth, now.Add(-time.Hour)),
+			"certificate 1 is outside its validity period"},
+		{"client only", selfSignedCertPEM(t, signer, x509.ExtKeyUsageClientAuth, now.Add(time.Hour)),
+			"certificate 1 disallows TLS server authentication"},
+		{"sensitive PEM label", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE CONFIG VALUE", Bytes: []byte("fixture")}),
+			"invalid TLS certificate or mismatched private key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(cert, tc.cert, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if startup, err := Configure("", cert, key, false); startup != nil || err == nil || err.Error() != tc.want {
+				t.Errorf("startup error = %v, want %q and no TLS config", err, tc.want)
+			}
+			if err := reload(); err == nil || err.Error() != tc.want {
+				t.Errorf("reload error = %v, want %q", err, tc.want)
+			}
+			if current, err := cfg.GetCertificate(&tls.ClientHelloInfo{}); err != nil || current != original {
+				t.Errorf("failed reload did not retain original pair: %v", err)
+			}
+		})
+	}
+}
 
 func TestReload(t *testing.T) {
 	dir := t.TempDir()

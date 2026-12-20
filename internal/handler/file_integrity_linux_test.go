@@ -252,6 +252,36 @@ func TestOneTimeTransferClaimsAcrossIndependentHandlers(t *testing.T) {
 	})
 }
 
+func TestResumeBusyDropKeepsReservation(t *testing.T) {
+	h := resumeHandler(t)
+	h.OneTimeUploadDirs = []string{h.Root.Name()}
+	for i := range uploaderSessionLimit {
+		checkChunk(t, h, chunkRequest(fmt.Sprintf("/file-%d", i), "0-0/2", "a"), 204, "1")
+	}
+	lock, err := os.Open(h.Root.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	checkChunk(t, h, chunkRequest("/file-0", "1-1/2", "b"), 503, "")
+	checkChunk(t, h, chunkRequest("/new", "0-1/2", "cd"), 503, "")
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	checkChunk(t, h, chunkRequest("/file-0", "1-1/2", "b"), 201, "")
+	checkChunk(t, h, chunkRequest("/new", "0-1/2", "cd"), 201, "")
+	for i := 1; i < uploaderSessionLimit; i++ {
+		// Terminal duplicate failures must release the remaining sessions.
+		checkChunk(t, h, chunkRequest(fmt.Sprintf("/file-%d", i), "1-1/2", "b"), 400, "")
+	}
+	if len(h.sessions.entries) != 0 {
+		t.Fatal("retained reservations after terminal failures")
+	}
+}
+
 func TestOverwritePreservesPOSIXAccessACL(t *testing.T) {
 	setfacl, err := exec.LookPath("setfacl")
 	if err != nil {

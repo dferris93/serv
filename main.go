@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -164,6 +165,7 @@ func main() {
 		Tree:                tree,
 		AllowDotFiles:       cfg.AllowDotFiles,
 		Compress:            cfg.Compress,
+		AllowedHosts:        cfg.AllowedHosts,
 		AllowedIPs:          ipChecker,
 		Sensitive:           sensitiveFiles,
 		Username:            creds.Username,
@@ -186,8 +188,7 @@ func main() {
 		Logger:              logger,
 	}
 
-	host := strings.Trim(cfg.ListenIP, "[]") // Bracketed literals were validated in config.Parse.
-	addr := net.JoinHostPort(host, strconv.Itoa(cfg.Port))
+	addr, tcpNetwork, udpNetwork := listenNetworks(cfg.ListenIP, cfg.Port)
 	limits := newClientLimits(cfg.MaxConnections, cfg.Bandwidth)
 	// Delays imposed by pacing must occur outside each network I/O deadline.
 	server := newHTTPServer(addr, withTransferTimeout(limits.limitBandwidth(h), cfg.TransferTimeout))
@@ -205,11 +206,11 @@ func main() {
 		server.TLSConfig = config
 	}
 
-	tcp, err := net.Listen("tcp", addr)
+	tcp, err := net.Listen(tcpNetwork, addr)
 	if err == nil {
 		listener := limits.listener(tcp)
 		if cfg.HTTP3 {
-			err = serveWithHTTP3(server, listener, limits)
+			err = serveWithHTTP3(server, listener, udpNetwork, limits)
 		} else if server.TLSConfig != nil {
 			err = server.ServeTLS(listener, "", "")
 		} else {
@@ -221,6 +222,26 @@ func main() {
 		log.Printf("Error starting server: %v", err)
 		os.Exit(1)
 	}
+}
+
+// Generic TCP and UDP can widen a wildcard bind to both IP families.
+// Pin literal addresses, including wildcards, to their own family.
+func listenNetworks(host string, port int) (address, tcpNetwork, udpNetwork string) {
+	host = strings.Trim(host, "[]") // Bracketed literals were validated in config.Parse.
+	if host == "*" {
+		host = ""
+	}
+	address = net.JoinHostPort(host, strconv.Itoa(port))
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		// Let the OS choose for the explicit dual-stack wildcard, and
+		// preserve Go's normal address selection for hostnames.
+		return address, "tcp", "udp"
+	}
+	if ip.Unmap().Is4() {
+		return address, "tcp4", "udp4"
+	}
+	return address, "tcp6", "udp6"
 }
 
 func watchCertificate(reload func() error) func() {

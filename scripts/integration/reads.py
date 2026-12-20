@@ -80,6 +80,17 @@ class Compression(ServerCase):
 
 
 class Public(ServerCase):
+    def test_decoded_path_limits_and_inherited_auth(self):
+        path = "/protected/" + "x%2F" * 126 + "new"
+        self.request("GET", path, 401)
+        auth = {"Authorization": "Basic " + base64.b64encode(b"ht:pass").decode()}
+        self.request("GET", path, 404, headers=auth)
+        self.request("POST", path + "%2Fmore", 414, b"upload")
+        at_limit = ("/" + "%61" * 31) * 128
+        self.request("GET", at_limit + "?query", 404)
+        fields, _ = self.request("HEAD", at_limit + "b", 414)
+        self.assertEqual(fields["Cache-Control"], "no-store")
+
     def test_listing_index_and_redirect(self):
         folder = self.site / "browse"
         folder.mkdir()
@@ -310,6 +321,25 @@ class RootRename(ServerCase):
         self.request("POST", "/added.txt", 201, b"added")
         self.assertEqual((original / "added.txt").read_bytes(), b"added")
         self.assertFalse((self.site / "added.txt").exists())
+
+
+class AuthCooldown(ServerCase):
+    def test_failed_credentials_share_the_socket_peer(self):
+        def headers(creds, attempt):
+            return {"Authorization": "Basic " + base64.b64encode(creds).decode(),
+                    "X-Forwarded-For": f"192.0.2.{attempt}", "X-Real-IP": f"198.51.100.{attempt}"}
+
+        for attempt in range(8):
+            creds = b"unknown:fixture" if attempt % 2 else b"reader:wrong"
+            fields, _ = self.request("GET", "/hello.txt", 401, headers=headers(creds, attempt))
+            self.assertIn("Basic", fields["WWW-Authenticate"])
+        for attempt, creds in enumerate((b"unknown:fixture", b"reader:fixture"), 8):
+            fields, _ = self.request("GET", "/hello.txt", 429, headers=headers(creds, attempt))
+            self.assertIn(int(fields["Retry-After"]), range(1, 6))
+            self.assertNotIn("WWW-Authenticate", fields)
+            self.assertEqual(fields["Cache-Control"], "no-store")
+        fields, _ = self.request("GET", "/hello.txt", 401)
+        self.assertIn("Basic", fields["WWW-Authenticate"])
 
 
 class Auth(ServerCase):

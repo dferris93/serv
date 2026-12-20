@@ -13,11 +13,13 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"serv/internal/security"
 )
 
 func TestConnectionSlots(t *testing.T) {
 	limits := newClientLimits(1, 0)
-	if peerIP("[::ffff:127.0.0.1]:443") != peerIP("127.0.0.1:80") {
+	if security.SocketPeer("[::ffff:127.0.0.1]:443") != security.SocketPeer("127.0.0.1:80") {
 		t.Fatal("mapped IPv4 was counted separately")
 	}
 	a := &net.TCPAddr{IP: net.ParseIP("192.0.2.1"), Port: 8001}

@@ -33,9 +33,15 @@ func testTree(t *testing.T, dir string) security.Tree {
 }
 
 func newTestHandler(t *testing.T, dir string) *Handler {
+	t.Helper()
+	hosts, err := security.ParseAllowedHosts("example.com", []string{"alias.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &Handler{
-		Tree:   testTree(t, dir),
-		Logger: log.New(io.Discard, "", 0),
+		AllowedHosts: hosts,
+		Tree:         testTree(t, dir),
+		Logger:       log.New(io.Discard, "", 0),
 	}
 }
 
@@ -55,6 +61,27 @@ func parseUploadResponse(t *testing.T, rr *httptest.ResponseRecorder) uploadResp
 func sha256Hex(content string) string {
 	sum := sha256.Sum256([]byte(content))
 	return fmt.Sprintf("%x", sum)
+}
+
+func TestUnknownHostRejectedBeforePathChecks(t *testing.T) {
+	h := newTestHandler(t, t.TempDir())
+	hosts, err := security.ParseAllowedHosts("127.0.0.1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.AllowedHosts = hosts
+	h.RequestChecks = []security.RequestCheck{func(*security.RequestContext) *security.CheckResult {
+		t.Fatal("checked path on an unrecognized host")
+		return nil
+	}}
+	for _, method := range []string{"GET", "HEAD", "POST"} {
+		req := httptest.NewRequest(method, "http://unrecognized.example/file", nil)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusMisdirectedRequest || rr.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: got %d %v", method, rr.Code, rr.Header())
+		}
+	}
 }
 
 func TestHandlerServesFile(t *testing.T) {

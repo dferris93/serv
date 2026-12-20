@@ -56,6 +56,9 @@ func (k *LinkKey) Issue(raw string, purpose LinkPurpose, until time.Time) (strin
 		u.Path != path.Clean(u.Path) || !strings.HasPrefix(u.Path, "/") || strings.IndexByte(u.Path, 0) >= 0 {
 		return "", errors.New("expected an absolute HTTP(S) file URL without credentials, query or fragment")
 	}
+	if RequestPathTooLong(u.Path) {
+		return "", errRequestPathTooLong
+	}
 	// Browsers omit the default port from Host, even for explicit URLs.
 	if u.Scheme == "http" && u.Port() == "80" || u.Scheme == "https" && u.Port() == "443" {
 		u.Host = strings.TrimSuffix(u.Host, ":"+u.Port())

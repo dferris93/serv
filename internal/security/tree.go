@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -78,18 +79,33 @@ func rootSuffix(root, name string) (string, bool) {
 // root. Resolve links component by component so absolute in-tree links work
 // without reopening the serving directory by its original name.
 func (t Tree) Resolve(name string) (string, string, error) {
-	return t.resolve(name, nil, nil, false)
+	full, rel, _, err := t.ResolveLinks(name)
+	return full, rel, err
 }
 
 // ResolveLinks also returns each symlink encountered, in traversal order.
 // Intermediate aliases can have different policies from the final target.
 func (t Tree) ResolveLinks(name string) (string, string, []string, error) {
-	var links []string
-	full, rel, err := t.resolve(name, &links, nil, false)
-	return full, rel, links, err
+	walk, err := t.resolve(context.Background(), name, nil, false)
+	if err != nil {
+		return "", "", walk.aliases, err
+	}
+	return filepath.Join(t.Root.Name(), walk.rel), walk.rel, walk.aliases, nil
 }
 
-func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks, verifyASCII bool) (string, string, error) {
+type resolution struct {
+	rel     string // Only valid on success. A missing final filename is allowed.
+	aliases []string
+	// Deepest existing directory for inherited policy, even when the
+	// requested suffix is missing or a non-directory blocks the walk.
+	policyDir string
+}
+
+func (t Tree) resolve(ctx context.Context, name string, spellings *SpellingChecks, verifyASCII bool) (resolution, error) {
+	var walk resolution
+	if err := ctx.Err(); err != nil {
+		return walk, err
+	}
 	base := t.Root.Name()
 	current := "."
 	pending := filepath.ToSlash(name)
@@ -98,6 +114,9 @@ func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks,
 	}
 	links := 0
 	for pending != "" {
+		if err := ctx.Err(); err != nil {
+			return walk, err
+		}
 		var part string
 		part, pending, _ = strings.Cut(pending, "/")
 		if part == "" || part == "." {
@@ -106,51 +125,58 @@ func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks,
 		// Re-enter the pinned namespace if an insecure external link points back.
 		next, err := filepath.Rel(base, filepath.Join(base, current, part))
 		if err != nil {
-			return "", "", err
+			return walk, err
 		}
 		if part == ".." {
 			if !t.AllowInsecure && !filepath.IsLocal(next) {
-				return "", "", ErrOutsideRoot
+				return walk, ErrOutsideRoot
 			}
 			current = next
 			continue
 		}
 		info, err := t.LstatResolved(next)
-		if os.IsNotExist(err) && pending == "" {
-			current = next
-			break
+		if os.IsNotExist(err) {
+			walk.policyDir = filepath.ToSlash(current)
+			if pending != "" {
+				return walk, err
+			}
+			walk.rel = filepath.ToSlash(next)
+			return walk, nil
 		}
 		if err != nil {
-			return "", "", err
+			return walk, err
 		}
 		if spellings != nil {
 			verifyPolicy := NeedsStoredSpelling(part)
 			if (verifyASCII || verifyPolicy) && !spellings.permits(t, current, part) {
-				return "", "", errUnverifiedSpelling
+				return walk, errUnverifiedSpelling
 			}
 			if verifyPolicy {
 				matches, err := MatchesPolicyEntry(next, info, t.LstatResolved)
 				if err != nil {
-					return "", "", errUnverifiedSpelling
+					return walk, errUnverifiedSpelling
 				}
 				if matches {
-					return "", "", errPolicyAlias
+					return walk, errPolicyAlias
 				}
 			}
 		}
 		if info.Mode()&os.ModeSymlink == 0 {
-			if pending != "" && !info.IsDir() {
-				return "", "", syscall.ENOTDIR
+			if !info.IsDir() {
+				walk.policyDir = filepath.ToSlash(current)
+				if pending != "" {
+					return walk, syscall.ENOTDIR
+				}
+				walk.rel = filepath.ToSlash(next)
+				return walk, nil
 			}
 			current = next
 			continue
 		}
-		if aliases != nil {
-			*aliases = append(*aliases, filepath.ToSlash(next))
-		}
+		walk.aliases = append(walk.aliases, filepath.ToSlash(next))
 		links++
 		if links > 40 {
-			return "", "", syscall.ELOOP
+			return walk, syscall.ELOOP
 		}
 		var target string
 		if filepath.IsLocal(next) {
@@ -159,7 +185,7 @@ func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks,
 			target, err = os.Readlink(filepath.Join(base, next))
 		}
 		if err != nil {
-			return "", "", err
+			return walk, err
 		}
 		// Mark a trailing directory separator explicitly so the ordinary
 		// component check rejects a symlink targeting a regular file plus "/".
@@ -172,15 +198,15 @@ func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks,
 			case prefixErr == nil:
 				current, target = ".", suffix
 			case !errors.Is(prefixErr, ErrOutsideRoot):
-				return "", "", prefixErr
+				return walk, prefixErr
 			case t.AllowInsecure:
 				current, err = filepath.Rel(base, "/")
 				if err != nil {
-					return "", "", err
+					return walk, err
 				}
 				target = strings.TrimLeft(target, "/")
 			default:
-				return "", "", ErrOutsideRoot
+				return walk, ErrOutsideRoot
 			}
 		}
 		if pending != "" && target != "" {
@@ -188,7 +214,9 @@ func (t Tree) resolve(name string, aliases *[]string, spellings *SpellingChecks,
 		}
 		pending = target + pending
 	}
-	return filepath.Join(base, current), filepath.ToSlash(current), nil
+	walk.rel = filepath.ToSlash(current)
+	walk.policyDir = walk.rel
+	return walk, nil
 }
 
 func (t Tree) Stat(name string) (os.FileInfo, error) {

@@ -18,7 +18,7 @@ func TestUnknownUserChecksPasswordAndDeniesAccess(t *testing.T) {
 	}
 	for _, policy := range []HtaccessCredentials{{Username: "alice", PasswordHash: hash}, {Users: users}} {
 		req := WithAuthCache(httptestRequest(t, "unknown", "fixture"))
-		if policy.matches(req) {
+		if match, err := policy.matches(req); err != nil || match {
 			t.Fatal("unrecognized account accepted")
 		}
 		checks := req.Context().Value(authCacheKey{}).(*sync.Map)

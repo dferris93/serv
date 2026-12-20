@@ -1,8 +1,12 @@
 package handler
 
 import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -100,7 +104,10 @@ func TestResumeMalformedRanges(t *testing.T) {
 
 func TestResumeRacingUpload(t *testing.T) {
 	h := resumeHandler(t)
-	r := chunkRequest("/data", "0-2/6", "abc")
+	h.UploadMaxBytes = 256 << 20
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r := chunkRequest("/data", "0-2/268435456", "abc").WithContext(ctx)
 	reader, writer := io.Pipe()
 	r.Body = reader
 	done := make(chan int)
@@ -114,10 +121,13 @@ func TestResumeRacingUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkChunk(t, h, chunkRequest("/data", "0-2/6", "abc"), 409, "")
-	writer.Close()
+	checkChunk(t, h, chunkRequest("/other", "0-0/2", "a"), 503, "")
+	cancel()
+	writer.CloseWithError(ctx.Err())
 	if code := <-done; code != 400 || len(h.sessions.entries) != 0 {
 		t.Fatalf("interrupted first upload: status %d sessions %d", code, len(h.sessions.entries))
 	}
+	checkChunk(t, h, chunkRequest("/other", "0-1/2", "ab"), 201, "")
 }
 
 func TestResumeExpiryAndSessionLimit(t *testing.T) {
@@ -125,9 +135,23 @@ func TestResumeExpiryAndSessionLimit(t *testing.T) {
 		h := resumeHandler(t)
 		for i := range sessionLimit {
 			r := chunkRequest(fmt.Sprintf("/file-%d", i), "0-1/6", "ab")
+			r.RemoteAddr = fmt.Sprintf("192.0.2.%d:%d", i/uploaderSessionLimit+1, i+1000)
 			checkChunk(t, h, r, 204, "2")
+			if i == uploaderSessionLimit-1 {
+				// Neither a mapped form of the same socket IP nor unverified
+				// metadata may create a separate quota on a public path.
+				spoof := chunkRequest("/spoof?serv-link=fake", "0-1/6", "ab")
+				spoof.RemoteAddr = "[::ffff:192.0.2.1]:9000"
+				spoof.Host = "alias.example"
+				spoof.SetBasicAuth("arbitrary", "ignored")
+				spoof.Header.Set("X-Forwarded-For", "192.0.2.20")
+				spoof.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Raw: []byte("unverified")}}}
+				checkChunk(t, h, spoof, 503, "")
+			}
 		}
-		checkChunk(t, h, chunkRequest("/overflow", "0-1/6", "ab"), 503, "")
+		overflow := chunkRequest("/overflow", "0-1/6", "ab")
+		overflow.RemoteAddr = "192.0.2.99:1000"
+		checkChunk(t, h, overflow, 503, "")
 		key, _ := progressKey(chunkRequest("/file-1", "0-1/6", "ab"), resumeID)
 		expired := h.sessions.entries[key]
 		time.Sleep(sessionIdle / 2)
@@ -145,6 +169,88 @@ func TestResumeExpiryAndSessionLimit(t *testing.T) {
 		}
 		checkChunk(t, h, chunkRequest("/file-1", "2-3/6", "cd"), 409, "")
 		checkChunk(t, h, chunkRequest("/file-0", "4-5/6", "ef"), 201, "")
+		checkChunk(t, h, chunkRequest("/overflow", "0-1/2", "ab"), 201, "")
+	})
+}
+
+func TestResumeByteReservations(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		maxBytes, budget int64
+	}{
+		{"default", 100 << 20, 256 << 20},
+		{"unlimited POST", 0, 1 << 30},
+		{"large file", 2 << 30, 2 << 30},
+		{"largest total", math.MaxInt64, math.MaxInt64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := resumeHandler(t)
+				h.UploadMaxBytes = tc.maxBytes
+				start := func(peer, file int, total int64) *http.Request {
+					r := chunkRequest(fmt.Sprintf("/f-%d-%d", peer, file), fmt.Sprintf("0-0/%d", total), "a")
+					r.RemoteAddr = fmt.Sprintf("192.0.2.%d:1000", peer)
+					return r
+				}
+				if tc.maxBytes == 0 {
+					checkChunk(t, h, start(1, 0, tc.budget+1), 413, "")
+				}
+				// Fill eight independent byte budgets with only a byte on disk
+				// per session, well below the global session count limit.
+				for peer := 1; peer <= 8; peer++ {
+					left := tc.budget
+					for i := 0; left > 0; i++ {
+						size := min(left, h.resumeMaxBytes())
+						checkChunk(t, h, start(peer, i, size), 204, "1")
+						left -= size
+					}
+					checkChunk(t, h, start(peer, 9, 2), 503, "")
+				}
+				checkChunk(t, h, start(9, 0, 2), 503, "")
+				time.Sleep(sessionIdle + time.Second)
+				synctest.Wait()
+				checkChunk(t, h, start(1, 0, 2), 204, "1")
+				checkChunk(t, h, start(9, 0, 2), 204, "1")
+			})
+		})
+	}
+}
+
+func TestResumeVerifiedOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := resumeHandler(t)
+		h.UploadMaxBytes = 256 << 20
+		start := func(path string) *http.Request {
+			return chunkRequest(path, "0-0/268435456", "a")
+		}
+		cert := func(path, id string) *http.Request {
+			r := start(path)
+			r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{Raw: []byte(id)}}}}
+			return r
+		}
+		checkChunk(t, h, cert("/one", "A"), 204, "1")
+		r := cert("/two", "A")
+		r.RemoteAddr = "192.0.2.99:1234"
+		checkChunk(t, h, r, 503, "")
+		checkChunk(t, h, cert("/two", "B"), 204, "1")
+
+		// A password required by an alias's target is a verified identity.
+		dir := filepath.Join(h.Root.Name(), "private")
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		reviewWrite(t, filepath.Join(dir, ".htaccess"), "username: alice\npassword: fixture\n")
+		if err := os.Symlink("private", filepath.Join(h.Root.Name(), "alias")); err != nil {
+			t.Fatal(err)
+		}
+		r = start("/alias/data")
+		r.SetBasicAuth("alice", "fixture")
+		checkChunk(t, h, r, 204, "1")
+		r = start("/private/more")
+		r.RemoteAddr = "192.0.2.99:1234"
+		r.SetBasicAuth("alice", "fixture")
+		checkChunk(t, h, r, 503, "")
+		checkChunk(t, h, start("/public"), 204, "1")
 	})
 }
 

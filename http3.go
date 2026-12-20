@@ -14,9 +14,9 @@ import (
 
 // Bind both sockets before accepting requests. Use the TCP listener's actual
 // address so that even -port 0 serves both protocols on one port.
-func serveWithHTTP3(server *http.Server, tcp net.Listener, limits *clientLimits) error {
+func serveWithHTTP3(server *http.Server, tcp net.Listener, udpNetwork string, limits *clientLimits) error {
 	defer tcp.Close()
-	udp, err := net.ListenPacket("udp", tcp.Addr().String())
+	udp, err := net.ListenPacket(udpNetwork, tcp.Addr().String())
 	if err != nil {
 		return fmt.Errorf("HTTP/3: %w", err)
 	}

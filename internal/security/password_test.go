@@ -39,22 +39,24 @@ func TestHashComparisonRechecksCredentials(t *testing.T) {
 	hash := fixtureHash(t, password)
 	creds := HtaccessCredentials{Username: "user", PasswordHash: hash}
 	req := WithAuthCache(httptestRequest(t, "user", password))
-	if !creds.matches(req) || !creds.matches(req.Clone(req.Context())) {
-		t.Fatal("valid password rejected")
+	for _, r := range []*http.Request{req, req.Clone(req.Context())} {
+		if match, err := creds.matches(r); err != nil || !match {
+			t.Fatalf("valid password rejected: %v", err)
+		}
 	}
 	creds.PasswordHash = fixtureHash(t, "replacement")
-	if creds.matches(req) {
+	if match, err := creds.matches(req); err != nil || match {
 		t.Fatal("old comparison reused after policy change")
 	}
 	creds.PasswordHash = hash
 	for _, pair := range [][2]string{{"wrong", password}, {"user", "wrong"}, {"user", ""}, {"user", hash}, {"user", password + "X"}} {
 		req.SetBasicAuth(pair[0], pair[1])
-		if creds.matches(req) {
+		if match, err := creds.matches(req); err != nil || match {
 			t.Fatal("invalid credentials accepted")
 		}
 	}
 	req.SetBasicAuth("user", hash)
-	if !(HtaccessCredentials{Username: "user", Password: hash}).matches(req) {
+	if match, err := (HtaccessCredentials{Username: "user", Password: hash}).matches(req); err != nil || !match {
 		t.Fatal("plaintext passwords must stay literal")
 	}
 }

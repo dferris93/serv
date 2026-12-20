@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"unicode"
@@ -83,19 +84,19 @@ func WithAuthCache(r *http.Request) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), authCacheKey{}, new(sync.Map)))
 }
 
-func (creds HtaccessCredentials) matches(r *http.Request) bool {
+func (creds HtaccessCredentials) matches(r *http.Request) (bool, error) {
 	if creds.Users == nil && creds.PasswordHash == "" {
-		return AuthCheck(r, creds.Username, creds.Password)
+		return AuthCheck(r, creds.Username, creds.Password), nil
 	}
 	username, password, ok := r.BasicAuth()
 	if !ok || creds.Password != "" || len(password) == 0 || len(password) > 72 {
-		return false
+		return false, nil
 	}
 	hash := creds.PasswordHash
 	var userMatch bool
 	if creds.Users != nil {
 		if creds.Username != "" || hash != "" {
-			return false
+			return false, nil
 		}
 		hash, userMatch = creds.Users.hashes[username]
 		if !userMatch {
@@ -103,27 +104,48 @@ func (creds HtaccessCredentials) matches(r *http.Request) bool {
 		}
 	} else {
 		if creds.Username == "" || ValidatePasswordHash(hash) != nil {
-			return false
+			return false, nil
 		}
 		userMatch = constantTimeStringEqual(username, creds.Username)
 	}
 	// Do the bcrypt work even for unknown users. Only a known account
 	// may authenticate, regardless of the fallback comparison result.
-	passwordMatch := checkPasswordHash(r, hash, password)
-	return userMatch && passwordMatch
+	passwordMatch, err := checkPasswordHash(r, hash, password)
+	return userMatch && passwordMatch, err
 }
 
-func checkPasswordHash(r *http.Request, hash, password string) bool {
+// Share capacity across handlers and transports. Allow an upload and a
+// progress query to authenticate together even on a single CPU.
+var bcryptSlots = make(chan struct{}, min(8, max(2, runtime.GOMAXPROCS(0))))
+
+var ErrAuthBusy = errors.New("authentication busy")
+
+func checkPasswordHash(r *http.Request, hash, password string) (bool, error) {
+	ctx := r.Context()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	key := passwordCheck{hash: hash, password: sha256.Sum256([]byte(password))}
-	cache, _ := r.Context().Value(authCacheKey{}).(*sync.Map)
+	cache, _ := ctx.Value(authCacheKey{}).(*sync.Map)
 	if cache != nil {
 		if match, found := cache.Load(key); found {
-			return match.(bool)
+			return match.(bool), nil
 		}
+	}
+	// Do not queue streams. Once started, bcrypt cannot be interrupted, so
+	// keep the slot until it returns even if the client disconnects.
+	select {
+	case bcryptSlots <- struct{}{}:
+		defer func() { <-bcryptSlots }()
+	default:
+		return false, ErrAuthBusy
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 	match := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 	if cache != nil {
 		cache.Store(key, match)
 	}
-	return match
+	return match, nil
 }

@@ -35,7 +35,7 @@ func TestInPlaceInputUpdateRequiresFreshCredentials(t *testing.T) {
 	if data, err := ReadConfigInput(path, registered); err == nil || len(data) != 0 {
 		t.Fatal("accepted an edited configuration using its stale registration")
 	}
-	if creds, err := tree.readHtaccess(".htaccess", registered[0].Info); err == nil || creds != (HtaccessCredentials{}) {
+	if creds, err := tree.readHtaccess(t.Context(), ".htaccess", registered[0].Info); err == nil || creds != (HtaccessCredentials{}) {
 		t.Fatal("returned credentials using a stale policy observation")
 	}
 	refreshed, err := ResolveSensitiveFiles([]string{path})
@@ -81,7 +81,7 @@ func TestPolicyObservationTracksResolvedPathAcrossRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tree.verifyHtaccessVersion(policy, initial, info); err != nil {
+	if err := tree.verifyHtaccessVersion(t.Context(), policy, initial, info); err != nil {
 		t.Fatalf("stable link failed validation: %v", err)
 	}
 	pending := filepath.Join(root, "active", "pending")
@@ -91,7 +91,7 @@ func TestPolicyObservationTracksResolvedPathAcrossRotation(t *testing.T) {
 	if err := os.Rename(pending, filepath.Join(root, policy)); err != nil {
 		t.Fatal(err)
 	}
-	if err := tree.verifyHtaccessVersion(policy, initial, info); err == nil {
+	if err := tree.verifyHtaccessVersion(t.Context(), policy, initial, info); err == nil {
 		t.Fatal("accepted a different resolved policy path")
 	}
 	creds, found, err := tree.LoadHtaccessCredentials("active/report")

@@ -21,6 +21,7 @@ type Config struct {
 	MaxConnections      int
 	Port                int
 	ListenIP            string
+	AllowedHosts        security.HostChecker
 	LogFile             string
 	Directory           string
 	CACertFile          string
@@ -134,17 +135,23 @@ func Parse() (Config, error) {
 		fmt.Fprintln(out, "  Use username and either password or passwordhash with ':' or '='.")
 		fmt.Fprintln(out, "  For multiple users use a single users: line with the JSON object from -users.")
 		fmt.Fprintln(out, "  .htaccess is never served to clients.")
+		fmt.Fprintln(out, "")
+		fmt.Fprintln(out, "Basic auth limits:")
+		fmt.Fprintln(out, "  Eight failures in 30s pause attempts from the same peer IP for 5s (HTTP 429).")
+		fmt.Fprintln(out, "  The process limits concurrent bcrypt checks to 2 through 8 based on GOMAXPROCS.")
+		fmt.Fprintln(out, "  If all slots are busy, serv returns HTTP 503.")
+		fmt.Fprintln(out, "  Follow Retry-After for either response.")
 	}
 
 	transferTimeout := flag.Duration("transfertimeout", 30*time.Second, "Idle limit per request body read and response write (e.g. 1m, 0 to disable)")
 	bandwidth := flag.Int64("bandwidth", 0, "Aggregate upload and download body bytes per second per peer IP (0 for unlimited)")
 	maxConnections := flag.Int("maxconnections", 0, "Maximum simultaneous connections per peer IP, including idle connections (0 for unlimited)")
-	port := flag.Int("port", 8889, "Port to listen on")
-	listenIP := flag.String("ip", "127.0.0.1", "IP to listen on")
+	port := flag.Int("port", 8889, "TCP port (also UDP with -http3), 0 for an available port")
+	listenIP := flag.String("ip", "127.0.0.1", "Listen address or hostname (0.0.0.0 for IPv4 only, :: for IPv6 only, '*' for both where supported)")
 	logFile := flag.String("log", "", "Log file path (empty for stdout)")
 	directory := flag.String("dir", ".", "Directory to serve")
 	CACertFile := flag.String("cacert", "", "Path to CA certificate file for TLS (optional).")
-	certFile := flag.String("cert", "", "TLS server certificate or leaf-first chain. SIGHUP reloads -cert and -key together")
+	certFile := flag.String("cert", "", "TLS server certificate or leaf-first chain. Checked with -key at startup and on SIGHUP reload")
 	keyFile := flag.String("key", "", "Private key matching the TLS server certificate")
 	http3 := flag.Bool("http3", false, "Also serve HTTP/3 on the same UDP port as HTTPS (requires -cert and -key)")
 	clientCertAuth := flag.Bool("mtls", false, "Require client certificate for TLS (optional)")
@@ -162,13 +169,16 @@ func Parse() (Config, error) {
 	compress := flag.Bool("compress", false, "Negotiate zstd and gzip for public text files (ranges and private responses stay uncompressed)")
 	allowedIPs := flag.String("allowedips", "", "Comma separated list of allowed IPs (optional)")
 	uploadEnabled := flag.Bool("upload", false, "Enable raw file POSTs and browser uploads (optional)")
-	resume := flag.Bool("resume", false, "Allow resumable Content-Range POSTs where uploads are enabled (15m idle expiry)")
-	uploadMaxMB := flag.Int("uploadmaxmb", 100, "Maximum size per uploaded file in MiB (optional, 0 for unlimited)")
+	resume := flag.Bool("resume", false, "Allow resumable Content-Range POSTs (8 sessions per uploader, 64 total, byte quotas, 15m idle expiry)")
+	uploadMaxMB := flag.Int("uploadmaxmb", 100, "Maximum MiB per file (0 allows unlimited single POSTs and resumable files up to 1 GiB)")
 	uploadOverwrite := flag.Bool("uploadoverwrite", false, "Allow uploaded files to overwrite existing files (optional)")
 	trustProxyHeaders := flag.Bool("trustproxyheaders", false, "Trust X-Forwarded-For and X-Real-IP headers in request logs (optional)")
 
+	var hostsFlag multiValueFlag
+	flag.Var(&hostsFlag, "host", "Allow an additional HTTP hostname (ASCII, no port). Repeat for each name. Signed links verify their own host and port")
+
 	var headersFlag multiValueFlag
-	flag.Var(&headersFlag, "header", "HTTP headers to include in the response. Can specify multiple.")
+	flag.Var(&headersFlag, "header", "Set a response header on successful files, listings and signed upload forms. Can specify multiple.")
 
 	var redirectsFlag multiValueFlag
 	flag.Var(&redirectsFlag, "redirect", "Redirect an exact /path to a destination (/path:destination). Can specify multiple.")
@@ -180,7 +190,7 @@ func Parse() (Config, error) {
 	flag.Var(&oneTimeDownloadDirsFlag, "otd", "Directory whose files are deleted after one successful GET. Can specify multiple.")
 
 	var oneTimeUploadDirsFlag multiValueFlag
-	flag.Var(&oneTimeUploadDirsFlag, "otu", "Directory that accepts one-time uploads and blocks downloads. Can specify multiple.")
+	flag.Var(&oneTimeUploadDirsFlag, "otu", "Write-only upload directory. Reject duplicates across the drop or per signed link with -linkkey. Can specify multiple.")
 
 	if err := flag.CommandLine.Parse(os.Args[1:]); err != nil {
 		return Config{}, err
@@ -223,6 +233,10 @@ func Parse() (Config, error) {
 		return Config{}, fmt.Errorf("-linkttl requires -downloadlink or -uploadlink")
 	}
 
+	hosts, err := security.ParseAllowedHosts(*listenIP, hostsFlag)
+	if err != nil {
+		return Config{}, err
+	}
 	headers, err := parseHeaders(headersFlag)
 	if err != nil {
 		return Config{}, err
@@ -237,6 +251,7 @@ func Parse() (Config, error) {
 		MaxConnections:      *maxConnections,
 		Port:                *port,
 		ListenIP:            *listenIP,
+		AllowedHosts:        hosts,
 		LogFile:             *logFile,
 		Directory:           *directory,
 		CACertFile:          *CACertFile,

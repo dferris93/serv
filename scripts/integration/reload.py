@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import signal
 import ssl
+import subprocess
 import time
 import unittest
 
@@ -41,19 +42,34 @@ class Reload(ServerCase):
         original = connect()
         sock = original.sock
         before = sock.getpeercert(binary_form=True)
+
+        def reject_pair(reason):
+            result = subprocess.run(
+                [os.environ["SERV_TEST_BIN"], "-port", "0", "-cert", cert, "-key", key],
+                cwd=self.site, capture_output=True, timeout=4,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b"Error configuring TLS: " + reason, result.stderr)
+            reload(b"TLS certificate reload failed, retaining previous pair: " + reason)
+            self.assertEqual(connect().sock.getpeercert(binary_form=True), before)
+
+        # Append an unrelated intermediate to the root-issued leaf.
+        chain = self.site.parent / "chain"
+        cert.write_bytes((tls / "server.pem").read_bytes() + (chain / "issuer.pem").read_bytes())
+        reject_pair(b"certificate 2 does not sign the previous certificate")
+        shutil.copyfile(tls / "server.pem", cert)
+
         # Replace the key independently, then try a matching client-only pair.
         key.rename(rotation / "first.key")
         shutil.copyfile(tls / "client.key", key)
         reload(b"TLS certificate reload failed")
         self.assertEqual(connect().sock.getpeercert(binary_form=True), before)
         shutil.copyfile(tls / "client.pem", cert)
-        reload(b"disallows TLS server authentication")
-        self.assertEqual(connect().sock.getpeercert(binary_form=True), before)
+        reject_pair(b"certificate 1 disallows TLS server authentication")
 
         # Switch from the directly signed leaf to one issued by an intermediate.
         key.rename(rotation / "failed.key")
         shutil.copyfile(tls / "server.key", key)
-        chain = self.site.parent / "chain"
         shutil.copyfile(chain / "server-chain.pem", cert)
         reload(b"TLS certificate reloaded")
         expected = ssl.PEM_cert_to_DER_cert((chain / "server.pem").read_text())

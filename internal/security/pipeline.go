@@ -3,31 +3,33 @@ package security
 import (
 	"errors"
 	"net/http"
-	"os"
+	"net/netip"
 	"path/filepath"
 	"slices"
-	"syscall"
 )
 
 type RequestContext struct {
 	Req *http.Request
 	Tree
-	RelPath       string
-	AllowDotFiles bool
-	AllowedIPs    IPChecker
-	Sensitive     []SensitiveFile
-	FilterGlobs   []string
-	Username      string
-	Password      string
-	PasswordHash  string
-	Users         *Users
-	Authed        bool
+	RelPath            string
+	AllowDotFiles      bool
+	AllowedIPs         IPChecker
+	Sensitive          []SensitiveFile
+	FilterGlobs        []string
+	Username           string
+	Password           string
+	PasswordHash       string
+	Users              *Users
+	AuthFailures       *AuthFailures // Only for client-facing challenges, never internal policy probes.
+	Authed             bool
+	BasicAuthenticated bool // An actual credential check succeeded, unlike access to a public path.
 }
 
 type CheckResult struct {
-	Status int
-	Public string
-	Auth   bool
+	Status     int
+	Public     string
+	Auth       bool
+	RetryAfter int
 }
 
 type RequestCheck func(*RequestContext) *CheckResult
@@ -101,6 +103,9 @@ func CheckCleanPath(ctx *RequestContext) *CheckResult {
 		return &CheckResult{Status: http.StatusInternalServerError, Public: "500 internal server error", Auth: true}
 	}
 	relPath, err := CleanRequestPath(ctx.Req.URL.Path)
+	if errors.Is(err, errRequestPathTooLong) {
+		return &CheckResult{Status: http.StatusRequestURITooLong, Public: "414 URI too long", Auth: true}
+	}
 	if err != nil {
 		return &CheckResult{Status: http.StatusForbidden, Public: "403 forbidden", Auth: true}
 	}
@@ -137,42 +142,67 @@ func CheckResolvedAuth(ctx *RequestContext, openedRel string) *CheckResult {
 	if ctx.Req == nil {
 		return &CheckResult{Status: http.StatusInternalServerError, Public: "500 internal server error", Auth: true}
 	}
+	request := ctx.Req.Context()
 	var scopes []string
-	_, resolved, aliases, err := ctx.ResolveLinks(ctx.RelPath)
-	if errors.Is(err, ErrOutsideRoot) {
-		return &CheckResult{Status: http.StatusForbidden, Public: "403 forbidden", Auth: true}
-	}
-	if err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
-		return &CheckResult{Status: http.StatusNotFound, Public: "404 not found", Auth: true}
-	}
-	for _, alias := range aliases {
-		parent := filepath.Dir(alias)
-		if !slices.Contains(scopes, parent) {
-			scopes = append(scopes, parent)
+	for _, name := range []string{ctx.RelPath, openedRel} {
+		walk, err := ctx.resolve(request, name, nil, false)
+		if errors.Is(err, ErrOutsideRoot) {
+			return &CheckResult{Status: http.StatusForbidden, Public: "403 forbidden", Auth: true}
+		}
+		if err != nil && walk.policyDir == "" {
+			return &CheckResult{Status: http.StatusNotFound, Public: "404 not found", Auth: true}
+		}
+		for _, alias := range walk.aliases {
+			parent := filepath.Dir(alias)
+			if !slices.Contains(scopes, parent) {
+				scopes = append(scopes, parent)
+			}
+		}
+		if !slices.Contains(scopes, walk.policyDir) {
+			scopes = append(scopes, walk.policyDir)
+		}
+		if openedRel == "" || openedRel == walk.rel {
+			break
 		}
 	}
-	// For missing paths apply their requested inherited policy. Existing
-	// external targets in insecure mode also require their own credentials.
-	if err != nil {
-		scopes = append(scopes, ctx.RelPath)
-	} else {
-		scopes = append(scopes, resolved)
-	}
-	if openedRel != "" && openedRel != resolved {
-		scopes = append(scopes, openedRel)
+	var peer netip.Addr
+	throttle := ctx.AuthFailures != nil && ctx.Req.Header.Get("Authorization") != ""
+	if throttle {
+		peer = SocketPeer(ctx.Req.RemoteAddr)
 	}
 	for _, scope := range scopes {
-		creds, found, err := ctx.LoadHtaccessCredentials(scope)
-		if err != nil {
+		creds, found, err := ctx.loadHtaccess(request, scope, ctx.LstatResolved)
+		if err != nil || request.Err() != nil {
 			return &CheckResult{Status: http.StatusNotFound, Public: "404 not found", Auth: true}
 		}
 		if !found {
 			creds = HtaccessCredentials{Username: ctx.Username, Password: ctx.Password, PasswordHash: ctx.PasswordHash, Users: ctx.Users}
 		}
-		if !creds.matches(ctx.Req) {
-			ctx.Authed = false
+		if creds == (HtaccessCredentials{}) {
+			continue
+		}
+		ctx.Authed = false
+		if throttle {
+			if seconds := ctx.AuthFailures.retryAfter(peer); seconds > 0 {
+				return &CheckResult{Status: http.StatusTooManyRequests, Public: "429 too many authentication failures", RetryAfter: seconds}
+			}
+		}
+		match, err := creds.matches(ctx.Req)
+		if errors.Is(err, ErrAuthBusy) {
+			return &CheckResult{Status: http.StatusServiceUnavailable, Public: "503 authentication busy", RetryAfter: 1}
+		}
+		// Count a completed mismatch even if the client disconnected during
+		// bcrypt. Cancellation before comparison consumes no failure budget.
+		if throttle && err == nil && !match {
+			ctx.AuthFailures.record(peer)
+		}
+		if err != nil || request.Err() != nil {
+			return &CheckResult{Status: http.StatusNotFound, Public: "404 not found", Auth: true}
+		}
+		if !match {
 			return &CheckResult{Status: http.StatusUnauthorized, Public: "401 unauthorized", Auth: false}
 		}
+		ctx.BasicAuthenticated = true
 	}
 	ctx.Authed = true
 	return nil

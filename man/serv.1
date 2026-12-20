@@ -1,4 +1,4 @@
-.TH SERV 1 "December 19, 2026" "serv" "User Commands"
+.TH SERV 1 "December 20, 2026" "serv" "User Commands"
 .SH NAME
 serv \- lightweight HTTP/HTTPS file server with access controls
 .SH SYNOPSIS
@@ -25,6 +25,11 @@ dotfiles. It always protects .htaccess. Configured TLS cert/key/CA files
 are never listed or downloadable, even if they live in the served tree or are
 symlinked into it.
 .PP
+Paths longer than 4,096 bytes or deeper than 128 nonempty components
+return HTTP 414. serv counts after URL decoding and before cleaning dot
+components. Slashes count toward the byte limit. The query string is
+excluded. The same limits apply when issuing signed links.
+.PP
 GET and HEAD supply a strong SHA-256 ETag for files up to 1 MiB. A matching
 ETag in If-Range permits resuming. For a valid byte range, HTTP dates and
 stale strong tags select a full response. Larger files stream with metadata
@@ -34,11 +39,31 @@ one-time transfers and errors use no-store.
 .SH OPTIONS
 .TP
 .BR \-port " " \fIN\fR
-Port to listen on. Default is 8889.
+TCP port to listen on. Default is 8889. Use 0 to let the OS choose a port.
+HTTP/3 uses the same port over UDP.
 .TP
 .BR \-ip " " \fIADDR\fR
-IP address to listen on. Default is 127.0.0.1. An explicitly empty address
-is an error.
+IP address or hostname to listen on. Default is 127.0.0.1.
+An explicitly empty address is an error.
+For TCP and QUIC, 0.0.0.0 listens only on IPv4 and :: only on IPv6.
+Earlier versions could accept both families on either wildcard.
+Use
+.B \-ip \(aq*\(aq
+to listen on all interfaces of both families where supported by the OS.
+Quote the asterisk to prevent shell expansion.
+.TP
+.BR \-host " " \fINAME\fR
+Allow an additional HTTP hostname, for example
+.BR "\-host files.example.org" .
+Repeat for each ASCII name. Omit ports and wildcards.
+By default, serv accepts the local IP address of the connection,
+the hostname supplied to
+.B \-ip
+and localhost on loopback. Other hosts receive HTTP 421.
+Names match case-insensitively with an optional final dot.
+Ordinary requests may omit the port or use any port from 1 to 65535.
+Configure reverse proxies to preserve Host. Forwarded host headers are ignored.
+Signed links verify their own host and port independently.
 .TP
 .BR \-transfertimeout " " \fIDURATION\fR
 Maximum wait per request body read or response write. Default is 30s.
@@ -91,7 +116,10 @@ Path to CA certificate file for TLS (optional). When
 is enabled, this CA bundle is used to verify client certificates.
 .TP
 .BR \-cert " " \fIPATH\fR
-Path to host certificate file for TLS (optional).
+Path to the PEM server certificate, optionally followed by its issuing
+certificates in leaf-first order. At startup and on SIGHUP, serv checks
+the key match, validity periods, server authentication usage and chain
+signatures. A failed check prevents startup.
 .TP
 .BR \-key " " \fIPATH\fR
 Path to private key file for TLS (optional).
@@ -182,7 +210,13 @@ Comma-separated list of allowed IPs or CIDR blocks. An explicitly empty
 allowlist is an error.
 .TP
 .BR \-header " " \fIKEY:VALUE\fR
-HTTP headers to include in the response. Can specify multiple.
+Set a header on successful file responses, listings and signed upload forms,
+including HTTP 304 responses. Repeat for additional fields.
+Generated listings and forms send X-Frame-Options: SAMEORIGIN unless
+X-Frame-Options or a Content-Security-Policy frame-ancestors directive
+is configured. Upload forms need inline scripts and same-origin requests.
+Signed responses always use Cache-Control: no-store and
+Referrer-Policy: no-referrer.
 .TP
 .BR \-redirect " " \fIFROM:TO\fR
 Redirect this exact URL path to a destination.
@@ -226,12 +260,22 @@ ID and preconditions across requests. The upload size limit applies to TOTAL.
 Partial POSTs and HEAD with the ID return HTTP 204 and Serv-Upload-Offset
 for the next chunk. Only the final HTTP 201 confirms storage.
 The browser chunks files larger than 4 MiB and can retry interrupted chunks.
-Each process holds at most 64 anonymous temporary files for resumption.
-Sessions expire after 15 idle minutes or on restart.
+Allow 8 sessions per uploader and 64 per process. Identify each uploader
+by authenticated username, signed upload link, verified client certificate
+or socket peer IP, in that order. Forwarded headers do not affect quotas.
+Reserve each declared total rounded up to a whole MiB. The uploader budget
+is the greater of 256 MiB and the configured file limit. The process budget
+is eight times that amount. At capacity, new sessions return HTTP 503
+with Retry-After. Existing sessions can continue. Reservations end on
+completion, terminal failure, restart or after 15 idle minutes.
+Use filesystem quotas and allow additional space for final staging.
 .TP
 .BR \-uploadmaxmb " " \fIN\fR
 Maximum size per uploaded file in MiB (optional). Default is 100.
-Set to 0 for unlimited request size. For overwrites, the size of the
+Set to 0 for unlimited single POSTs. In this mode resumable files have a
+1 GiB limit and the reservation budgets are 1 GiB per uploader and 8 GiB
+per process. The browser uses a single POST for larger files.
+For overwrites, the size of the
 existing file is limited to this many MiB, or
 100 MiB when set to 0. Exceeding the verification limit returns HTTP 413.
 .TP
@@ -282,11 +326,21 @@ in an adjacent .serv-upload-hold-* directory.
 .BR \-otu " " \fIPATH\fR
 Directory that accepts one-time uploads and blocks downloads.
 Can specify multiple. Relative paths are resolved under the served directory.
-These directories show upload controls, hide all entries,
-store uploads as name_sha256.ext, reject duplicate SHA-256 content,
-and return 404 for direct file downloads.
-Duplicate checks compare bytes of eligible, same-size files. They skip
-protected files and subtrees the submitting user cannot access.
+These directories show upload controls, hide all entries and return 404
+for direct file downloads.
+With \-linkkey, serv stores uploads as name_linkid_sha256.ext. The link
+ID is the first 32 hexadecimal digits of the SHA-256 digest of the verified
+query. Allow 98 extra bytes in the filename for both digests and separators.
+The final digest covers the submitted bytes. The same link cannot
+submit those bytes again while the file remains in place. Independent
+links can submit identical content even to the same destination.
+For confidential drops, issue a separate link per submitter and keep the
+directory off unsigned listeners.
+.PP
+Unsigned drops store uploads as name_sha256.ext and reject duplicate
+content across the drop. These checks compare bytes of eligible,
+same-size files. They skip protected files and subtrees the submitting
+user cannot access.
 Full comparisons have a budget of 4 MiB or the size of the submitted file,
 whichever is greater. Each candidate with a previously observed differing
 byte can require one additional byte read. If the check needs more work or
@@ -305,6 +359,19 @@ Use one username and one password or passwordhash with ':' or '=' delimiters
 (e.g. "username: admin"). To allow multiple users, use a single users:
 line containing the JSON object described under \-users. Mixing formats or
 duplicating entries blocks the subtree. .htaccess is never served to clients.
+.SH AUTHENTICATION LIMITS
+After eight failed Basic Auth attempts from one socket peer IP in a 30-second
+window, serv returns HTTP 429 for further credentials from that IP for five
+seconds. Requests without credentials still receive a 401 challenge.
+The limit spans connections, streams and directories. serv tracks up to
+4,096 recently failing IPs. Clients behind a proxy or NAT share its limit,
+even with \-trustproxyheaders. Configure per-client throttling at a trusted
+proxy.
+.PP
+Concurrent bcrypt checks across the process are limited to the startup value
+of GOMAXPROCS, with a minimum of two and a maximum of eight.
+If no slot is free, serv returns HTTP 503.
+For either limit, wait the number of seconds in Retry-After before retrying.
 .SH SECURITY
 By default, serv rejects path traversal, symlink escapes, and hardlinks.
 It hides dotfiles and sensitive TLS files from listings and direct access.

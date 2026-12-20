@@ -2,6 +2,7 @@ package security
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -20,6 +22,13 @@ import (
 type IPChecker struct {
 	subnets []*net.IPNet
 	ips     map[string]struct{}
+}
+
+// SocketPeer normalizes a request's RemoteAddr for resource limits. Unknown
+// addresses share the zero address. Never pass forwarded headers here.
+func SocketPeer(remote string) netip.Addr {
+	addr, _ := netip.ParseAddrPort(remote)
+	return addr.Addr().Unmap().WithZone("")
 }
 
 type HtaccessCredentials struct {
@@ -106,7 +115,39 @@ func AuthCheck(r *http.Request, username, password string) bool {
 	return CheckBasicAuth(r, username, password)
 }
 
+const (
+	maxPathBytes      = 4096
+	maxPathComponents = 128
+)
+
+var errRequestPathTooLong = fmt.Errorf("decoded URL path exceeds %d bytes or %d components", maxPathBytes, maxPathComponents)
+
+// RequestPathTooLong checks URL.Path before cleaning, including any dot
+// components. Repeated slashes count toward the byte limit only.
+func RequestPathTooLong(urlPath string) bool {
+	if len(urlPath) > maxPathBytes {
+		return true
+	}
+	// A nonempty component and its separator need at least two bytes.
+	if len(urlPath) <= 2*maxPathComponents {
+		return false
+	}
+	depth := 0
+	for part := range strings.SplitSeq(urlPath, "/") {
+		if part != "" {
+			depth++
+			if depth > maxPathComponents {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func CleanRequestPath(urlPath string) (string, error) {
+	if RequestPathTooLong(urlPath) {
+		return "", errRequestPathTooLong
+	}
 	// net/http has already unescaped URL.Path. Decoding again changes literal
 	// percent characters in filenames and can address a different file.
 	cleaned := path.Clean(strings.TrimLeft(urlPath, "/"))
@@ -304,29 +345,41 @@ func (t Tree) pinnedInputRelative(name string) (string, bool) {
 }
 
 func (t Tree) LoadHtaccessCredentials(relPath string) (HtaccessCredentials, bool, error) {
-	dir := relPath
-	external := relPath != "" && !filepath.IsLocal(relPath)
-	if dir == "." {
-		dir = ""
+	ctx := context.Background()
+	walk, err := t.resolve(ctx, relPath, nil, false)
+	if err != nil && walk.policyDir == "" {
+		return HtaccessCredentials{}, true, err
 	}
+	return t.loadHtaccess(ctx, walk.policyDir, t.LstatResolved)
+}
 
+// Start at a directory already reached by the component walk. Probe each
+// canonical ancestor once. Resolve and revalidate the policy itself on a hit.
+func (t Tree) loadHtaccess(ctx context.Context, dir string, lstat func(string) (os.FileInfo, error)) (HtaccessCredentials, bool, error) {
+	external := !filepath.IsLocal(dir)
 	for {
-		_, parent, err := t.Resolve(dir)
-		var entry os.FileInfo
-		if err == nil {
-			entry, err = t.LstatResolved(filepath.Join(parent, ".htaccess"))
+		if err := ctx.Err(); err != nil {
+			return HtaccessCredentials{}, true, err
+		}
+		htRel := path.Join(dir, ".htaccess")
+		entry, err := lstat(htRel)
+		if canceled := ctx.Err(); canceled != nil {
+			return HtaccessCredentials{}, true, canceled
 		}
 		if err == nil {
-			htRel := path.Join(dir, ".htaccess")
 			if entry.Mode()&os.ModeSymlink != 0 {
 				// The policy entry exists. A broken target must fail closed
 				// instead of inheriting more permissive credentials.
-				entry, err = t.Stat(htRel)
+				target, resolveErr := t.resolve(ctx, htRel, nil, false)
+				if resolveErr != nil {
+					return HtaccessCredentials{}, true, resolveErr
+				}
+				entry, err = t.StatResolved(target.rel)
 				if err != nil {
 					return HtaccessCredentials{}, true, err
 				}
 			}
-			creds, err := t.readHtaccess(htRel, entry)
+			creds, err := t.readHtaccess(ctx, htRel, entry)
 			if err != nil {
 				return HtaccessCredentials{}, true, err
 			}
@@ -335,11 +388,11 @@ func (t Tree) LoadHtaccessCredentials(relPath string) (HtaccessCredentials, bool
 			}
 			return creds, true, nil
 		}
-		if err != nil && !os.IsNotExist(err) && !errors.Is(err, syscall.ENOTDIR) {
+		if !os.IsNotExist(err) {
 			return HtaccessCredentials{}, true, err
 		}
 
-		if dir == "" {
+		if dir == "." {
 			break
 		}
 		if external {
@@ -358,26 +411,23 @@ func (t Tree) LoadHtaccessCredentials(relPath string) (HtaccessCredentials, bool
 			continue
 		}
 		dir = path.Dir(dir)
-		if dir == "." {
-			dir = ""
-		}
 	}
 
 	return HtaccessCredentials{}, false, nil
 }
 
-func (t Tree) readHtaccess(relPath string, expected os.FileInfo) (HtaccessCredentials, error) {
+func (t Tree) readHtaccess(ctx context.Context, relPath string, expected os.FileInfo) (HtaccessCredentials, error) {
 	if !expected.Mode().IsRegular() {
 		return HtaccessCredentials{}, fmt.Errorf(".htaccess is not a regular file")
 	}
-	_, resolvedRel, err := t.Resolve(relPath)
+	target, err := t.resolve(ctx, relPath, nil, false)
 	if err != nil {
 		return HtaccessCredentials{}, err
 	}
-	if !IsHtaccessPath(resolvedRel) {
+	if !IsHtaccessPath(target.rel) {
 		return HtaccessCredentials{}, fmt.Errorf("credential source must be named .htaccess")
 	}
-	file, err := t.OpenResolved(resolvedRel)
+	file, err := t.OpenResolved(target.rel)
 	if err != nil {
 		return HtaccessCredentials{}, err
 	}
@@ -390,14 +440,14 @@ func (t Tree) readHtaccess(relPath string, expected os.FileInfo) (HtaccessCreden
 		return HtaccessCredentials{}, fmt.Errorf(".htaccess changed during authorization")
 	}
 	source := &io.LimitedReader{R: file, N: info.Size()}
-	creds, err := parseHtaccess(source)
+	creds, err := parseHtaccess(ctx, source)
 	if err != nil {
 		return HtaccessCredentials{}, err
 	}
 	if source.N != 0 {
 		return HtaccessCredentials{}, fmt.Errorf(".htaccess changed during authorization")
 	}
-	if err := t.verifyHtaccessVersion(relPath, resolvedRel, info); err != nil {
+	if err := t.verifyHtaccessVersion(ctx, relPath, target.rel, info); err != nil {
 		return HtaccessCredentials{}, err
 	}
 	return creds, nil
@@ -405,15 +455,15 @@ func (t Tree) readHtaccess(relPath string, expected os.FileInfo) (HtaccessCreden
 
 // Re-resolve the policy name, including any symlink, before accepting
 // credentials. Rotation or an in-place edit invalidates the snapshot.
-func (t Tree) verifyHtaccessVersion(relPath, resolvedRel string, info os.FileInfo) error {
-	_, currentRel, err := t.Resolve(relPath)
+func (t Tree) verifyHtaccessVersion(ctx context.Context, relPath, resolvedRel string, info os.FileInfo) error {
+	target, err := t.resolve(ctx, relPath, nil, false)
 	if err != nil {
 		return err
 	}
-	if currentRel != resolvedRel {
+	if target.rel != resolvedRel {
 		return fmt.Errorf(".htaccess target changed during authorization")
 	}
-	current, err := t.LstatResolved(currentRel)
+	current, err := t.LstatResolved(target.rel)
 	if err != nil {
 		return err
 	}
@@ -423,11 +473,14 @@ func (t Tree) verifyHtaccessVersion(relPath, resolvedRel string, info os.FileInf
 	return nil
 }
 
-func parseHtaccess(file io.Reader) (HtaccessCredentials, error) {
+func parseHtaccess(ctx context.Context, file io.Reader) (HtaccessCredentials, error) {
 	var creds HtaccessCredentials
 	var hasUser, hasPassword bool
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return HtaccessCredentials{}, err
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue

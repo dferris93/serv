@@ -19,6 +19,7 @@ function element(id) {
 const location = new URL("https://example.test//reports/");
 if (mode === "signed") location.href = "https://example.test/data?serv-link=fixture";
 const files = names.map((name) => ({name, size: mode === "empty" ? 0 : 1024}));
+if (mode === "resume-fallback") files[0].size = 2 ** 30 + 1;
 const calls = [];
 let timers = 0;
 let reloads = 0;

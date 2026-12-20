@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -93,12 +94,22 @@ type PathACLContext struct {
 	Spellings     *SpellingChecks
 }
 
+func (ctx PathACLContext) requestContext() context.Context {
+	if ctx.Spellings != nil && ctx.Spellings.Context != nil {
+		return ctx.Spellings.Context
+	}
+	return context.Background()
+}
+
 func EvaluatePathACL(ctx PathACLContext) PathACLReason {
-	_, resolvedRel, aliases, _ := ctx.ResolveLinks(ctx.RelPath)
-	return EvaluateResolvedPathACL(ctx, resolvedRel, aliases)
+	walk, _ := ctx.resolve(ctx.requestContext(), ctx.RelPath, nil, false)
+	return EvaluateResolvedPathACL(ctx, walk.rel, walk.aliases)
 }
 
 func EvaluateResolvedPathACL(ctx PathACLContext, resolvedRel string, aliases []string) PathACLReason {
+	if ctx.requestContext().Err() != nil {
+		return PathACLSpelling
+	}
 	if ctx.IsSensitiveFile(ctx.TargetInfo, ctx.Sensitive) {
 		return PathACLSensitive
 	}
@@ -111,13 +122,12 @@ func EvaluateResolvedPathACL(ctx PathACLContext, resolvedRel string, aliases []s
 		// On filesystems with equivalent names, the spelling in the URL or
 		// symlink may differ from the name against which the glob was written.
 		// Resolve every existing component, including the parent of new uploads.
-		var verifiedAliases []string
-		_, verifiedRel, err := ctx.resolve(ctx.RelPath, &verifiedAliases, checks, withFilters)
+		verified, err := ctx.resolve(ctx.requestContext(), ctx.RelPath, checks, withFilters)
 		if errors.Is(err, errPolicyAlias) {
 			return PathACLHtaccess
 		}
-		if errors.Is(err, errUnverifiedSpelling) || (resolvedRel != "" &&
-			(err != nil || verifiedRel != resolvedRel || !slices.Equal(aliases, verifiedAliases))) {
+		if ctx.requestContext().Err() != nil || errors.Is(err, errUnverifiedSpelling) || (resolvedRel != "" &&
+			(err != nil || verified.rel != resolvedRel || !slices.Equal(aliases, verified.aliases))) {
 			if !withFilters {
 				return PathACLSpelling
 			}

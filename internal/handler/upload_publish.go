@@ -238,12 +238,27 @@ func (h *Handler) validatePublication(ctx context.Context, target *uploadTarget,
 	}
 	if target.request != nil {
 		dest, err := filepath.Rel(h.Root.Name(), filepath.Join(target.TargetDir, name))
-		if err != nil || security.CheckResolvedAuth(target.request, filepath.ToSlash(dest)) != nil {
+		if err != nil {
 			return fmt.Errorf("upload authorization changed during copy")
+		}
+		if err := target.recheckAuth(filepath.ToSlash(dest)); err != nil {
+			return err
 		}
 	}
 
 	return ctx.Err()
+}
+
+func (target *uploadTarget) recheckAuth(rel string) error {
+	if target.request != nil {
+		if result := security.CheckResolvedAuth(target.request, rel); result != nil {
+			if result.RetryAfter > 0 {
+				return security.ErrAuthBusy
+			}
+			return os.ErrPermission
+		}
+	}
+	return nil
 }
 
 func (target *uploadTarget) destinationChanged() error {

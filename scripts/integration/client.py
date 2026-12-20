@@ -31,6 +31,12 @@ class ServerCase(unittest.TestCase):
         self.assertEqual(actual, status, f"{method} {path}: {data[:200]!r}")
         return fields, data
 
+    def check_form_headers(self, fields):
+        self.assertEqual(fields.get_content_type(), "text/html")
+        self.assertEqual(fields.get("Content-Security-Policy"), "frame-ancestors 'self'")
+        self.assertEqual(fields.get("X-Frame-Options"), "SAMEORIGIN")
+        self.assertEqual(fields.get("X-Content-Type-Options"), "nosniff")
+
     def check_results(self, response, *files):
         headers, data = response
         self.assertEqual(headers.get_content_type(), "application/json")

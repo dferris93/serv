@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -21,6 +22,7 @@ type Handler struct {
 	uploadOrigin        http.CrossOriginProtection
 	AllowDotFiles       bool
 	Compress            bool
+	AllowedHosts        security.HostChecker
 	AllowedIPs          security.IPChecker
 	Sensitive           []security.SensitiveFile
 	Username            string
@@ -42,6 +44,7 @@ type Handler struct {
 	TrustProxyHeaders   bool
 	Logger              *log.Logger
 
+	authFailures   security.AuthFailures
 	uploadProgress sync.Map // uploadProgressKey to *receivedBytes, only while the POST is active
 	sessions       uploadSessions
 	duplicates     duplicateIndex
@@ -97,19 +100,23 @@ func (h *Handler) authContext(r *http.Request, rel string) security.RequestConte
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	r = security.WithAuthCache(r)
-	h.protectLogOnce.Do(h.protectLogFile)
 	policy := &responsePolicy{
 		ResponseWriter: w,
+		signed:         h.LinkKey != nil,
 		quicHead:       r.ProtoMajor == 3 && r.Method == http.MethodHead,
 		private: r.Header.Get("Authorization") != "" || h.AllowedIPs.Enabled() ||
 			(r.TLS != nil && len(r.TLS.VerifiedChains) > 0) ||
 			(r.Method != http.MethodGet && r.Method != http.MethodHead),
 	}
 	rw := logging.NewResponseWriter(policy)
+	if security.RequestPathTooLong(r.URL.Path) {
+		h.logAndReturnError(rw, r, true, "414 URI too long", http.StatusRequestURITooLong)
+		return
+	}
 	var uploadForm bool
 	if h.LinkKey != nil {
-		policy.signed = true
+		// The signature already authenticates the public Host, including
+		// the non-default port, even behind a TLS-terminating proxy.
 		policy.private = true
 		purpose := h.linkPurpose(r)
 		if purpose == "" {
@@ -118,6 +125,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		uploadForm = purpose == security.UploadLink && r.Method == http.MethodGet
 		policy.attachment = purpose == security.DownloadLink
+	} else if !h.AllowedHosts.Allowed(r) {
+		h.logAndReturnError(rw, r, true, "421 misdirected request", http.StatusMisdirectedRequest)
+		return
 	}
 
 	if r.Method == http.MethodPost && h.uploadOrigin.Check(r) != nil {
@@ -125,7 +135,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r = security.WithAuthCache(r)
+	h.protectLogOnce.Do(h.protectLogFile)
 	ctx := h.authContext(r, "")
+	ctx.AuthFailures = &h.authFailures
 	ctx.AllowDotFiles = h.AllowDotFiles
 	ctx.AllowedIPs = h.AllowedIPs
 	ctx.Sensitive = h.Sensitive
@@ -135,7 +148,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		checks = security.DefaultRequestChecks()
 	}
 	if result := security.RunRequestChecks(checks, &ctx); result != nil {
-		h.logAndReturnError(rw, r, result.Auth, result.Public, result.Status)
+		writeCheckError(rw, result)
+		h.logRequest(r, rw)
 		return
 	}
 	if (r.Method == http.MethodPost || uploadForm) && (len(h.OneTimeUploadDirs) != 0 || len(h.OneTimeDownloadDirs) != 0) {
@@ -162,6 +176,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodPost || uploadForm {
+		if uploadForm {
+			policy.configurePage(h.Headers)
+		}
 		h.handleUpload(rw, r, &ctx)
 		h.logRequest(r, rw)
 		return
@@ -214,7 +231,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		policy.configured = h.Headers
+		policy.configurePage(h.Headers)
 		h.serveDir(rw, r, opened, ctx.RelPath, ctx.Authed)
 		return
 	}
@@ -224,9 +241,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) checkOpenedAuth(rw *logging.ResponseWriter, r *http.Request, relPath, resolvedRel string) bool {
 	ctx := h.authContext(r, relPath)
+	ctx.AuthFailures = &h.authFailures
 	result := security.CheckResolvedAuth(&ctx, resolvedRel)
 	if result != nil {
-		h.logAndReturnError(rw, r, result.Auth, result.Public, result.Status)
+		writeCheckError(rw, result)
+		h.logRequest(r, rw)
 		return false
 	}
 	return true
@@ -456,6 +475,13 @@ func (h *Handler) checkReadACLs(ctx context.Context, relPath, resolvedRel string
 func (h *Handler) logAndReturnError(rw *logging.ResponseWriter, r *http.Request, ac bool, errorMsg string, errorCode int) {
 	writeRequestError(rw, ac, errorMsg, errorCode)
 	h.logRequest(r, rw)
+}
+
+func writeCheckError(rw *logging.ResponseWriter, result *security.CheckResult) {
+	if result.RetryAfter > 0 {
+		rw.Header().Set("Retry-After", strconv.Itoa(result.RetryAfter))
+	}
+	writeRequestError(rw, result.Auth, result.Public, result.Status)
 }
 
 func writeRequestError(rw *logging.ResponseWriter, ac bool, errorMsg string, errorCode int) {

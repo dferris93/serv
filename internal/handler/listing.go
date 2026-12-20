@@ -33,7 +33,7 @@ type dirListingData struct {
 	Entries        []dirEntry
 	GeneratedAt    string
 	UploadEnabled  bool
-	Resume         bool
+	ResumeMaxBytes int64
 	LinkName       string
 	SingleFileOnly bool
 	ShowListing    bool
@@ -475,9 +475,9 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
           var options = {method: "POST", headers: {...headers, "Content-Type": "application/octet-stream"},
             {{if .LinkName}}referrerPolicy: "origin",{{end}}
             redirect: "error", body: file};
-          {{if .Resume}}
+          {{if .ResumeMaxBytes}}
           var chunkSize = 4 * 1024 * 1024;
-          if (file.size > chunkSize) {
+          if (file.size > chunkSize && file.size <= {{.ResumeMaxBytes}}) {
             var start = 0;
             while (start < file.size) {
               var end = Math.min(start + chunkSize, file.size);
@@ -784,7 +784,7 @@ func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, opened *
 		Entries:        listing,
 		GeneratedAt:    time.Now().Format("Jan 02, 2006 15:04"),
 		UploadEnabled:  h.UploadEnabled || hideListing,
-		Resume:         h.Resume,
+		ResumeMaxBytes: h.resumeMaxBytes(),
 		SingleFileOnly: h.UploadOverwrite && !hideListing,
 		ShowListing:    !hideListing,
 	}
@@ -816,7 +816,7 @@ func (h *Handler) serveLinkForm(w http.ResponseWriter, r *http.Request, target u
 	data := dirListingData{
 		Title: "Upload as " + target.FileName, Path: r.URL.Path,
 		GeneratedAt:   time.Now().Format("Jan 02, 2006 15:04"),
-		UploadEnabled: true, Resume: h.Resume, SingleFileOnly: true, LinkName: target.FileName,
+		UploadEnabled: true, ResumeMaxBytes: h.resumeMaxBytes(), SingleFileOnly: true, LinkName: target.FileName,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := dirListingTemplate.Execute(w, data); err != nil {

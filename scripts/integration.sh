@@ -127,6 +127,7 @@ authorityKeyIdentifier = keyid:always
 [ alt_names ]
 DNS.1 = localhost
 IP.1 = 127.0.0.1
+IP.2 = ::1
 EOF
 
   cat >"${TMP_DIR}/client.cnf" <<'EOF'
@@ -487,6 +488,7 @@ main() {
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
   run_cases reads Public DefaultLogs
   expect_body "hello" "http://127.0.0.1:${port}/hello.txt"
+  expect_status 421 "http://127.0.0.1:${port}/hello.txt" -H 'Host: unknown.example'
   expect_header "X-Test" "ok" "http://127.0.0.1:${port}/hello.txt"
   expect_no_header "X-Test" "http://127.0.0.1:${port}/missing.txt"
   expect_listing_contains "hello.txt" "http://127.0.0.1:${port}/"
@@ -646,7 +648,8 @@ main() {
   stop_server
 
   log "testing upload + cleanup"
-  start_server_retry -ip 127.0.0.1 -dir "$SITE_DIR" -upload -uploadmaxmb 1 -filter "*.log"
+  start_server_retry -ip 127.0.0.1 -dir "$SITE_DIR" -upload -uploadmaxmb 1 -filter "*.log" \
+    -host files.example -host alias.example -trustproxyheaders
   port="${SERVER_PORT}"
   wait_for_url "http://127.0.0.1:${port}/hello.txt"
   run_cases uploads Uploads
@@ -690,16 +693,19 @@ main() {
   stop_server
 
   log "testing resumable uploads and browser file selection, drops and retries"
-  start_server_retry -upload -resume -uploadmaxmb 9 -otu drop -redirect "/uploads/browser-redirect:/uploads/redirected"
+  local -a browser_headers=(-header "Content-Security-Policy: frame-ancestors 'self'"
+    -header "X-Frame-Options: SAMEORIGIN" -header "X-Content-Type-Options: nosniff")
+  start_server_retry -upload -resume -uploadmaxmb 9 -otu drop -host other.example \
+    -redirect "/uploads/browser-redirect:/uploads/redirected" "${browser_headers[@]}"
   run_cases uploads Resumable
   run_cases uploads Browser
   stop_server
 
   log "testing upload session capacity and restart"
-  start_server_retry -upload -resume -uploadmaxmb -1 -transfertimeout 0
+  start_server_retry -upload -resume -uploadmaxmb -1 -transfertimeout 0 -host upload.example
   run_cases uploads BeforeRestart
   stop_server
-  start_server_retry -upload -resume
+  start_server_retry -upload -resume -host upload.example
   run_cases uploads AfterRestart
   stop_server
 
@@ -716,7 +722,8 @@ main() {
   mkdir -p "$signed_site/drop" "$signed_site/once"
   openssl rand -out "$signed_site/link.key" 32
   start_server_retry -dir "$signed_site" -linkkey "$signed_site/link.key" -upload -resume -otu drop -otd once \
-    -filter blocked -compress -redirect /redirect:/blocked
+    -filter blocked -compress -redirect /redirect:/blocked "${browser_headers[@]}" \
+    -header "Cache-Control: public" -header "Referrer-Policy: unsafe-url"
   SITE_DIR="$signed_site" run_cases links SignedLinks
   stop_server
   start_server_retry -dir "$signed_site" -linkkey "$signed_site/link.key" -username reader -password fixture
@@ -769,8 +776,9 @@ main() {
   expect_body hello "http://127.0.0.1:$SERVER_PORT/hello.txt" -u reader:fixture
   stop_server
   unset SERV_TEST_HASH
-  start_server_retry -username reader -passwordhash "$pass_hash"
+  start_server_retry -username reader -passwordhash "$pass_hash" -trustproxyheaders
   expect_body hello "http://127.0.0.1:$SERVER_PORT/hello.txt" -u reader:fixture
+  run_cases reads AuthCooldown
   stop_server
 
   log "testing multiple users, protected user file and subtree credentials"
@@ -795,6 +803,15 @@ main() {
   expect_file_absent "$SITE_DIR/uploads/owned"
   expect_status 201 "$resume_url" -u alice:fixture -H "$resume_id" -H 'Content-Range: bytes 3-5/6' --data-binary def
   expect_file_content abcdef "$SITE_DIR/uploads/owned"
+  # Reserve 256 MiB in three one-byte chunks. Bob shares Alice's socket
+  # address but has his own capacity and can still start an upload.
+  local reserved
+  for reserved in 100 99 57; do
+    expect_status 204 "$pass_url/uploads/reserved-$reserved" -u alice:fixture -H "$resume_id" \
+      -H "Content-Range: bytes 0-0/$((reserved * 1024 * 1024))" --data-binary a
+  done
+  expect_status 503 "$pass_url/uploads/extra" -u alice:fixture -H "$resume_id" -H 'Content-Range: bytes 0-0/2' --data-binary a
+  expect_status 204 "$pass_url/uploads/extra" -u bob:other -H "$resume_id" -H 'Content-Range: bytes 0-0/2' --data-binary a
   expect_status 404 "$pass_url/users.json" -u alice:fixture
   expect_status 404 "$pass_url/users.json" -u bob:other --data-binary replacement
   expect_listing_absent users.json "$pass_url/" -u bob:other
@@ -848,10 +865,15 @@ EOF
   run_cases reads TrustedLogs
   stop_server
 
+  local public_ip=127.0.0.1
   if python3 -c 'import socket; s = socket.socket(socket.AF_INET6); s.bind(("::1", 0))' 2>/dev/null; then
+    # Exercise both TCP and QUIC on IPv6 for the public HTTPS listener.
+    public_ip='[::1]'
     log "testing IPv6 loopback and CIDR allowlist"
     start_server_retry -ip '[::1]' -allowedips '::1/128'
     expect_body hello "http://[::1]:$SERVER_PORT/hello.txt"
+    expect_body hello "http://[::1]:$SERVER_PORT/hello.txt" -H 'Host: localhost'
+    expect_status 421 "http://[::1]:$SERVER_PORT/hello.txt" -H 'Host: unknown.example'
     stop_server
   else
     [[ "${SERV_TEST_STRICT:-0}" != 1 ]] || fail "strict tests require IPv6 loopback"
@@ -946,9 +968,9 @@ EOF
   # renamed or newly added test must never disappear behind a -run filter.
   python3 -c 'import sys; sys.stdout.buffer.write(b"x" * (2 << 20))' >"$SITE_DIR/large.txt"
   (
-    start_peer -cert "$TLS_DIR/server.pem" -key "$TLS_DIR/server.key" -http3 -compress -maxconnections 2
+    start_peer -ip "$public_ip" -cert "$TLS_DIR/server.pem" -key "$TLS_DIR/server.key" -http3 -compress -maxconnections 2
     cd "$ROOT_DIR"
-    SERV_TEST_HTTP3="$url" SERV_TEST_HTTP3_PUBLIC="https://127.0.0.1:$SERVER_PORT" SERV_TEST_TLS="$TLS_DIR" \
+    SERV_TEST_HTTP3="$url" SERV_TEST_HTTP3_PUBLIC="https://$public_ip:$SERVER_PORT" SERV_TEST_TLS="$TLS_DIR" \
       go test -v -count=1 ./scripts/integration | tee "$TMP_DIR/live-go.log"
   )
   grep -q '^--- PASS: ' "$TMP_DIR/live-go.log" || fail "no live Go tests ran"

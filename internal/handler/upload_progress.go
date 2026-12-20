@@ -1,17 +1,20 @@
 package handler
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 )
 
 const progressIDHeader = "Serv-Upload-ID"
 
 type uploadProgressKey struct {
-	host, path string
-	id         [16]byte
+	host, path         string
+	id                 [16]byte
+	auth, client, link [sha256.Size]byte
 }
 
 func progressKey(r *http.Request, id string) (uploadProgressKey, bool) {
@@ -20,7 +23,14 @@ func progressKey(r *http.Request, id string) (uploadProgressKey, bool) {
 		return uploadProgressKey{}, false
 	}
 	_, err := hex.Decode(token[:], []byte(id))
-	return uploadProgressKey{host: r.Host, path: r.URL.Path, id: token}, err == nil
+	key := uploadProgressKey{host: r.Host, path: r.URL.Path, id: token, auth: sha256.Sum256([]byte(r.Header.Get("Authorization")))}
+	if strings.HasPrefix(r.URL.RawQuery, "serv-link=") {
+		key.link = sha256.Sum256([]byte(r.URL.RawQuery))
+	}
+	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 {
+		key.client = sha256.Sum256(r.TLS.VerifiedChains[0][0].Raw)
+	}
+	return key, err == nil
 }
 
 type receivedBytes struct{ atomic.Int64 }
@@ -36,8 +46,21 @@ func (h *Handler) serveUploadProgress(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	key, valid := progressKey(r, r.Header.Get(progressIDHeader))
 	if valid {
-		if count, ok := h.uploadProgress.Load(key); ok {
-			w.Header().Set("Serv-Upload-Received", strconv.FormatInt(count.(*receivedBytes).Load(), 10))
+		count, active := h.uploadProgress.Load(key)
+		// Test for an in-flight POST first. Publication clears the saved
+		// offset before clearing that marker, so a HEAD racing completion
+		// cannot report the old offset as safe to retry.
+		offset, partial := h.sessions.offset(key)
+		if partial || active {
+			received := offset
+			if active {
+				received = max(received, count.(*receivedBytes).Load())
+				w.Header().Set("Serv-Upload-Active", "1")
+			}
+			if partial {
+				w.Header().Set(offsetHeader, strconv.FormatInt(offset, 10))
+			}
+			w.Header().Set("Serv-Upload-Received", strconv.FormatInt(received, 10))
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}

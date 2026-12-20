@@ -10,11 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"serv/internal/security"
 )
 
 type Config struct {
+	TransferTimeout     time.Duration
+	Bandwidth           int64
+	MaxConnections      int
 	Port                int
 	ListenIP            string
 	LogFile             string
@@ -22,16 +26,26 @@ type Config struct {
 	CACertFile          string
 	CertFile            string
 	KeyFile             string
+	HTTP3               bool
 	ClientCertAuth      bool
 	Username            string
 	Password            string
+	PasswordHash        string
+	UsersFile           string
+	HashPassword        bool
+	LinkKeyFile         string
+	DownloadLink        string
+	UploadLink          string
+	LinkTTL             time.Duration
 	AllowInsecure       bool
 	AllowDotFiles       bool
+	Compress            bool
 	AllowedIPs          []string
 	Headers             map[string]string
 	Redirects           map[string]string
 	FilterGlobs         []string
 	UploadEnabled       bool
+	Resume              bool
 	UploadMaxMB         int
 	UploadOverwrite     bool
 	OneTimeDownloadDirs []string
@@ -105,35 +119,50 @@ func splitCommaList(value string) []string {
 func Parse() (Config, error) {
 	flag.CommandLine.Usage = func() {
 		out := flag.CommandLine.Output()
-		fmt.Fprintln(out, "serv is a lightweight HTTP/HTTPS file server for sharing a directory.")
-		fmt.Fprintln(out, "It supports TLS/mTLS, basic auth with .htaccess overrides, IP allowlists,")
-		fmt.Fprintln(out, "custom headers/redirects, and a custom directory listing with")
-		fmt.Fprintln(out, "secure-by-default file access.")
+		fmt.Fprintln(out, "Share a directory over HTTP or HTTPS. Uploads are disabled by default.")
+		fmt.Fprintln(out, "Run serv without flags to browse the current directory on 127.0.0.1:8889.")
 		fmt.Fprintln(out, "")
-		fmt.Fprintf(out, "Usage of %s:\n", os.Args[0])
+		fmt.Fprintln(out, "Usage:")
+		fmt.Fprintf(out, "  %s [options]\n", os.Args[0])
+		fmt.Fprintf(out, "  %s -hashpassword\n", os.Args[0])
+		fmt.Fprintf(out, "  %s -linkkey FILE -linkttl DURATION (-downloadlink URL | -uploadlink URL)\n\n", os.Args[0])
 		flag.PrintDefaults()
 		fmt.Fprintln(out, "")
-		fmt.Fprintln(out, "Htaccess:")
+		fmt.Fprintln(out, "Per-directory authentication:")
 		fmt.Fprintln(out, "  If a .htaccess file exists in a directory (or any parent up to the served root),")
-		fmt.Fprintln(out, "  its username/password override -username/-password for that subtree.")
-		fmt.Fprintln(out, "  Format supports username/password entries with ':' or '=' (e.g. username: admin).")
+		fmt.Fprintln(out, "  its credentials override the global credentials for that subtree.")
+		fmt.Fprintln(out, "  Use username and either password or passwordhash with ':' or '='.")
+		fmt.Fprintln(out, "  For multiple users use a single users: line with the JSON object from -users.")
 		fmt.Fprintln(out, "  .htaccess is never served to clients.")
 	}
 
+	transferTimeout := flag.Duration("transfertimeout", 30*time.Second, "Idle limit per request body read and response write (e.g. 1m, 0 to disable)")
+	bandwidth := flag.Int64("bandwidth", 0, "Aggregate upload and download body bytes per second per peer IP (0 for unlimited)")
+	maxConnections := flag.Int("maxconnections", 0, "Maximum simultaneous connections per peer IP, including idle connections (0 for unlimited)")
 	port := flag.Int("port", 8889, "Port to listen on")
 	listenIP := flag.String("ip", "127.0.0.1", "IP to listen on")
 	logFile := flag.String("log", "", "Log file path (empty for stdout)")
 	directory := flag.String("dir", ".", "Directory to serve")
 	CACertFile := flag.String("cacert", "", "Path to CA certificate file for TLS (optional).")
-	certFile := flag.String("cert", "", "Path to host certificate file for TLS (optional)")
-	keyFile := flag.String("key", "", "Path to private key file for TLS (optional)")
+	certFile := flag.String("cert", "", "TLS server certificate or leaf-first chain. SIGHUP reloads -cert and -key together")
+	keyFile := flag.String("key", "", "Private key matching the TLS server certificate")
+	http3 := flag.Bool("http3", false, "Also serve HTTP/3 on the same UDP port as HTTPS (requires -cert and -key)")
 	clientCertAuth := flag.Bool("mtls", false, "Require client certificate for TLS (optional)")
 	username := flag.String("username", "", "Username for basic auth (optional). Supports env:VAR or file:/path/to/file")
 	password := flag.String("password", "", "Password for basic auth (optional). Supports env:VAR or file:/path/to/file")
+	passwordHash := flag.String("passwordhash", "", "Basic auth bcrypt hash. Accepts a literal, env:VAR or file:PATH (JSON passwordhash). Use with -username only in place of -password")
+	hashPassword := flag.Bool("hashpassword", false, "Read one password (1 to 72 bytes) from stdin, print its bcrypt hash and exit. Use alone")
+	usersFile := flag.String("users", "", "Basic auth JSON file mapping usernames to bcrypt hashes. Mutually exclusive with -username, -password and -passwordhash")
+	linkKey := flag.String("linkkey", "", "Require signed links for all requests using a protected 32-byte key file")
+	downloadLink := flag.String("downloadlink", "", "Print a signed download URL and exit. Use only with -linkkey and -linkttl")
+	uploadLink := flag.String("uploadlink", "", "Print a signed upload URL and exit. Use only with -linkkey and -linkttl")
+	linkTTL := flag.Duration("linkttl", 0, "Validity of a new signed URL, e.g. 10m. Required for -downloadlink or -uploadlink")
 	allowInsecure := flag.Bool("insecure", false, "Allow insecure symlinks and files (optional)")
 	allowDotFiles := flag.Bool("allowdotfiles", false, "Allow files starting with a dot (optional)")
+	compress := flag.Bool("compress", false, "Negotiate zstd and gzip for public text files (ranges and private responses stay uncompressed)")
 	allowedIPs := flag.String("allowedips", "", "Comma separated list of allowed IPs (optional)")
 	uploadEnabled := flag.Bool("upload", false, "Enable raw file POSTs and browser uploads (optional)")
+	resume := flag.Bool("resume", false, "Allow resumable Content-Range POSTs where uploads are enabled (15m idle expiry)")
 	uploadMaxMB := flag.Int("uploadmaxmb", 100, "Maximum size per uploaded file in MiB (optional, 0 for unlimited)")
 	uploadOverwrite := flag.Bool("uploadoverwrite", false, "Allow uploaded files to overwrite existing files (optional)")
 	trustProxyHeaders := flag.Bool("trustproxyheaders", false, "Trust X-Forwarded-For and X-Real-IP headers in request logs (optional)")
@@ -159,11 +188,18 @@ func Parse() (Config, error) {
 	if flag.NArg() != 0 {
 		return Config{}, fmt.Errorf("unexpected positional arguments; use -dir to select the serving directory")
 	}
+	if *hashPassword && flag.NFlag() != 1 {
+		return Config{}, fmt.Errorf("-hashpassword must be used alone")
+	}
 	var emptyFlag string
 	flag.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "ip", "dir", "username", "password", "cert", "key", "cacert":
+		case "ip", "dir", "username", "password", "passwordhash", "users", "cert", "key", "cacert", "linkkey", "downloadlink", "uploadlink":
 			if f.Value.String() == "" {
+				emptyFlag = f.Name
+			}
+		case "linkttl":
+			if *linkTTL < time.Millisecond {
 				emptyFlag = f.Name
 			}
 		case "allowedips":
@@ -172,8 +208,19 @@ func Parse() (Config, error) {
 			}
 		}
 	})
+	if emptyFlag == "linkttl" {
+		return Config{}, fmt.Errorf("-linkttl must be at least 1ms")
+	}
 	if emptyFlag != "" {
 		return Config{}, fmt.Errorf("-%s requires a nonempty value", emptyFlag)
+	}
+
+	if *downloadLink != "" || *uploadLink != "" {
+		if *linkKey == "" || *linkTTL == 0 || flag.NFlag() != 3 {
+			return Config{}, fmt.Errorf("use exactly -linkkey, -linkttl and either -downloadlink or -uploadlink")
+		}
+	} else if *linkTTL != 0 {
+		return Config{}, fmt.Errorf("-linkttl requires -downloadlink or -uploadlink")
 	}
 
 	headers, err := parseHeaders(headersFlag)
@@ -185,6 +232,9 @@ func Parse() (Config, error) {
 		return Config{}, err
 	}
 	cfg := Config{
+		TransferTimeout:     *transferTimeout,
+		Bandwidth:           *bandwidth,
+		MaxConnections:      *maxConnections,
 		Port:                *port,
 		ListenIP:            *listenIP,
 		LogFile:             *logFile,
@@ -192,16 +242,26 @@ func Parse() (Config, error) {
 		CACertFile:          *CACertFile,
 		CertFile:            *certFile,
 		KeyFile:             *keyFile,
+		HTTP3:               *http3,
 		ClientCertAuth:      *clientCertAuth,
 		Username:            *username,
 		Password:            *password,
+		PasswordHash:        *passwordHash,
+		UsersFile:           *usersFile,
+		HashPassword:        *hashPassword,
+		LinkKeyFile:         *linkKey,
+		LinkTTL:             *linkTTL,
+		DownloadLink:        *downloadLink,
+		UploadLink:          *uploadLink,
 		AllowInsecure:       *allowInsecure,
 		AllowDotFiles:       *allowDotFiles,
+		Compress:            *compress,
 		AllowedIPs:          splitCommaList(*allowedIPs),
 		Headers:             headers,
 		Redirects:           redirects,
 		FilterGlobs:         filtersFlag,
 		UploadEnabled:       *uploadEnabled,
+		Resume:              *resume,
 		UploadMaxMB:         *uploadMaxMB,
 		UploadOverwrite:     *uploadOverwrite,
 		OneTimeDownloadDirs: oneTimeDownloadDirsFlag,
@@ -216,6 +276,21 @@ func Parse() (Config, error) {
 }
 
 func Validate(cfg Config) error {
+	if cfg.UsersFile != "" && (cfg.Username != "" || cfg.Password != "" || cfg.PasswordHash != "") {
+		return fmt.Errorf("-users conflicts with -username, -password and -passwordhash")
+	}
+	if cfg.PasswordHash != "" && (cfg.Password != "" || cfg.Username == "") {
+		return fmt.Errorf("-passwordhash requires -username and conflicts with -password")
+	}
+	if cfg.TransferTimeout < 0 {
+		return fmt.Errorf("-transfertimeout must not be negative")
+	}
+	if cfg.Bandwidth < 0 {
+		return fmt.Errorf("-bandwidth must not be negative")
+	}
+	if cfg.MaxConnections < 0 {
+		return fmt.Errorf("-maxconnections must not be negative")
+	}
 	for _, pattern := range cfg.FilterGlobs {
 		if err := security.ValidateGlob(pattern); err != nil {
 			return fmt.Errorf("invalid -filter %q: %w", pattern, err)
@@ -241,6 +316,9 @@ func Validate(cfg Config) error {
 	}
 	if (cfg.CertFile == "") != (cfg.KeyFile == "") {
 		return fmt.Errorf("TLS requires both -cert and -key")
+	}
+	if cfg.HTTP3 && cfg.CertFile == "" {
+		return fmt.Errorf("-http3 requires -cert and -key")
 	}
 	if cfg.ClientCertAuth && (cfg.CertFile == "" || cfg.KeyFile == "" || cfg.CACertFile == "") {
 		return fmt.Errorf("-mtls requires -cert, -key, and -cacert")

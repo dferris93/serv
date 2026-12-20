@@ -158,6 +158,36 @@ class Overwrites(ServerCase):
         self.assertEqual(os.getxattr(path, "system.posix_acl_access"), acl)
 
 
+class Resumable(ServerCase):
+    def test_ordered_chunks(self):
+        url = UPLOADS + "resumed"
+        path = self.site / "uploads/resumed"
+        token = {"Serv-Upload-ID": os.urandom(16).hex()}
+        self.request("POST", url, 413, b"abc", {**token, "Content-Range": "bytes 0-2/9437185"})
+        headers, _ = self.request("POST", url, 204, b"abc", {**token, "Content-Range": "bytes 0-2/6"})
+        self.assertEqual(headers["Serv-Upload-Offset"], "3")
+        self.assertFalse(path.exists())
+        self.request("GET", url, 404)
+        self.request("POST", url, 409, b"ef", {**token, "Content-Range": "bytes 4-5/6"})
+        self.request("HEAD", url, 404, headers={"Serv-Upload-ID": "0" * 32})
+        headers, _ = self.request("HEAD", url, 204, headers=token)
+        self.assertEqual(headers["Serv-Upload-Offset"], "3")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.request("POST", url, 201, b"def", {**token, "Content-Range": "bytes 3-5/6"})
+        self.assertEqual(path.read_bytes(), b"abcdef")
+        self.request("HEAD", url, 404, headers=token)
+
+    def test_write_only(self):
+        for filename, code in [("resumed.txt", 201), ("copy.txt", 400)]:
+            url = "/drop/" + filename
+            token = {"Serv-Upload-ID": os.urandom(16).hex()}
+            self.request("POST", url, 204, b"partial ", {**token, "Content-Range": "bytes 0-7/12"})
+            self.request("POST", url, code, b"drop", {**token, "Content-Range": "bytes 8-11/12"})
+        stored = "resumed_" + digest(b"partial drop") + ".txt"
+        self.assertEqual((self.site / "drop" / stored).read_bytes(), b"partial drop")
+        self.request("GET", "/drop/" + stored, 404)
+
+
 class Browser(ServerCase):
     def test_live_file_picker_drop_and_redirect(self):
         browser = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
@@ -190,11 +220,14 @@ class Browser(ServerCase):
         self.assertEqual(json.loads(report.read_text()), {
             "selected": "2 file(s) selected.", "submitted": "Uploaded 2, failed 0.",
             "dropped": "Uploaded 1, failed 0.", "progressStarted": True, "progressFinished": True,
+            "resumed": "Uploaded 1, failed 0.", "chunks": ["bytes 0-4194303/4194305", "bytes 4194304-4194304/4194305",
+                                                        "bytes 4194304-4194304/4194305"],
             "redirect": "Uploaded 0, failed 0, unconfirmed 1.",
         })
         for name in ("browser #1.txt", "browser 100%.txt"):
             self.assertEqual((self.site / "uploads" / name).read_text(), name)
         self.assertEqual((self.site / "uploads/browser-drop").read_text(), "drop")
+        self.assertEqual((self.site / "uploads/browser-resume").read_bytes(), bytes(4 * MIB) + b"!")
         self.assertFalse((self.site / "uploads/redirected").exists())
 
 

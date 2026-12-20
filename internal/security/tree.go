@@ -15,6 +15,7 @@ type Tree struct {
 	Root           *os.Root
 	ConfiguredRoot string // Original absolute -dir spelling, which can be a symlink.
 	AllowInsecure  bool
+	RotatedInputs  *InputHistory
 }
 
 var ErrOutsideRoot = errors.New("path escapes serving root")

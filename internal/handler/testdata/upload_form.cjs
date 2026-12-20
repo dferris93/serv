@@ -17,6 +17,7 @@ function element(id) {
   return elements.get(id);
 }
 const location = new URL("https://example.test//reports/");
+if (mode === "signed") location.href = "https://example.test/data?serv-link=fixture";
 const files = names.map((name) => ({name, size: mode === "empty" ? 0 : 1024}));
 const calls = [];
 let timers = 0;
@@ -81,6 +82,7 @@ vm.runInNewContext(script, {
     }
     const result = {name: body.name, status: "uploaded"};
     const payload = {uploaded: 1, failed: 0, files: [result]};
+    if (mode === "signed") result.name = "data";
     if (mode === "missing-name") delete result.name;
     if (mode === "wrong-name") result.name = "other.txt";
     if (mode === "contradictory-counts") payload.failed = 1;
@@ -92,6 +94,15 @@ element("upload-zone").drop({dataTransfer: {files}});
 setImmediate(async () => {
   if (mode === "reject") {
     assert.equal(calls.length, 0);
+    return;
+  }
+  if (mode === "signed") {
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url.href, location.href);
+    assert.equal(calls[0].body.name, "local-name");
+    assert.equal(status.textContent, "Uploaded 1, failed 0.");
+    assert.match(element("upload-results").children[0].textContent, /data: uploaded/);
+    assert.equal(pendingTimers.size, 0);
     return;
   }
   if (mode === "progress") {

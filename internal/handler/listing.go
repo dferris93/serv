@@ -33,6 +33,8 @@ type dirListingData struct {
 	Entries        []dirEntry
 	GeneratedAt    string
 	UploadEnabled  bool
+	Resume         bool
+	LinkName       string
 	SingleFileOnly bool
 	ShowListing    bool
 }
@@ -426,15 +428,20 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
       }
 
       function buildUploadURL(fileName) {
+        {{if .LinkName}}
+        return window.location.href;
+        {{else}}
         var basePath = window.location.pathname;
         if (basePath.slice(-1) !== "/") {
           basePath += "/";
         }
         return window.location.origin + basePath + encodeURIComponent(fileName);
+        {{end}}
       }
 
       async function sendFile(file) {
-        var url = buildUploadURL(file.name);
+        var destination = {{if .LinkName}}{{.LinkName}}{{else}}file.name{{end}};
+        var url = buildUploadURL(destination);
         var id = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (byte) {
           return byte.toString(16).padStart(2, "0");
         }).join("");
@@ -464,16 +471,73 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
           }
         }
 
+        async function postFile() {
+          var options = {method: "POST", headers: {...headers, "Content-Type": "application/octet-stream"},
+            {{if .LinkName}}referrerPolicy: "origin",{{end}}
+            redirect: "error", body: file};
+          {{if .Resume}}
+          var chunkSize = 4 * 1024 * 1024;
+          if (file.size > chunkSize) {
+            var start = 0;
+            while (start < file.size) {
+              var end = Math.min(start + chunkSize, file.size);
+              options.body = file.slice(start, end);
+              options.headers["Content-Range"] = "bytes " + start + "-" + (end - 1) + "/" + file.size;
+              var result;
+              try {
+                result = await fetch(url, options);
+              } catch (error) {
+                // A response can be lost after the server accepted a chunk.
+                // Only retry a final chunk if it is known to be incomplete.
+                var offset = null;
+                for (var wait of [500, 1000, 2000]) {
+                  await new Promise(function (resolve) { setTimeout(resolve, wait); });
+                  try {
+                    var state = await fetch(url, {method: "HEAD", headers: headers, redirect: "error", cache: "no-store"});
+                    if (state.status === 404 && start === 0) {
+                      offset = "0";
+                      break;
+                    }
+                    if (state.status === 204 && !state.headers.get("Serv-Upload-Active")) {
+                      offset = state.headers.get("Serv-Upload-Offset");
+                      break;
+                    }
+                  } catch {}
+                }
+                if (offset === String(start)) {
+                  result = await fetch(url, options);
+                } else if (offset === String(end) && end < file.size) {
+                  start = end;
+                  showProgress(start);
+                  continue;
+                } else {
+                  throw error;
+                }
+              }
+              if (result.status === 201 && end !== file.size) {
+                throw new Error("Premature upload confirmation");
+              }
+              if (result.status !== 204 || end === file.size) {
+                return result;
+              }
+              if (result.headers.get("Serv-Upload-Offset") !== String(end)) {
+                throw new Error("Unexpected resume offset");
+              }
+              start = end;
+              showProgress(start);
+            }
+          }
+          {{end}}
+          return fetch(url, options);
+        }
+
         progress.hidden = false;
         showProgress(0);
         if (file.size) {
           timer = setTimeout(checkProgress, 300);
         }
         try {
-          var response = await fetch(url, {
-            method: "POST", headers: {...headers, "Content-Type": "application/octet-stream"},
-            redirect: "error", body: file
-          });
+          var response = await postFile();
           var payload = await response.json().catch(function () { return null; });
           var result = payload && Array.isArray(payload.files) && payload.files.length === 1 && payload.files[0];
           var confirmed = result && result.status === "uploaded" && typeof result.name === "string" &&
@@ -484,7 +548,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
             return result;
           }
           var retryable = response.status === 503 && result && result.status === "error" &&
-            result.name === file.name && payload.uploaded === 0 && payload.failed === 1;
+            result.name === destination && payload.uploaded === 0 && payload.failed === 1;
           if ((response.status >= 400 && response.status < 500) || retryable) {
             return {name: file.name, status: "error", message: result && result.message || "Upload failed (HTTP " + response.status + ")"};
           }
@@ -513,7 +577,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
         if (files.length > 1) {
           results.textContent = "";
           progress.hidden = true;
-          status.textContent = "Upload one file at a time when overwrites are enabled.";
+          status.textContent = "{{if .LinkName}}This link accepts one file at a time.{{else}}Upload one file at a time when overwrites are enabled.{{end}}";
           return;
         }
         {{else if .ShowListing}}
@@ -554,6 +618,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
           progress.hidden = uploaded !== files.length;
           renderResults(fileResults);
           status.textContent = "Uploaded " + uploaded + ", failed " + failed + (unconfirmed ? ", unconfirmed " + unconfirmed : "") + ".";
+          {{if not .LinkName}}
           if (uploaded === files.length) {
             setTimeout(function () {
               if (version === selectionVersion) {
@@ -561,6 +626,7 @@ var dirListingTemplate = template.Must(template.New("dir-listing").Parse(`<!doct
               }
             }, 600);
           }
+          {{end}}
         } catch (err) {
           status.textContent = err.message || "Upload failed.";
         } finally {
@@ -718,6 +784,7 @@ func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, opened *
 		Entries:        listing,
 		GeneratedAt:    time.Now().Format("Jan 02, 2006 15:04"),
 		UploadEnabled:  h.UploadEnabled || hideListing,
+		Resume:         h.Resume,
 		SingleFileOnly: h.UploadOverwrite && !hideListing,
 		ShowListing:    !hideListing,
 	}
@@ -741,6 +808,20 @@ func (h *Handler) serveDir(rw *logging.ResponseWriter, r *http.Request, opened *
 	}
 
 	h.logRequest(r, rw)
+}
+
+// The upload link fixes the destination independently of the selected
+// local filename. It never enumerates the parent or opens the destination.
+func (h *Handler) serveLinkForm(w http.ResponseWriter, r *http.Request, target uploadTarget) {
+	data := dirListingData{
+		Title: "Upload as " + target.FileName, Path: r.URL.Path,
+		GeneratedAt:   time.Now().Format("Jan 02, 2006 15:04"),
+		UploadEnabled: true, Resume: h.Resume, SingleFileOnly: true, LinkName: target.FileName,
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := dirListingTemplate.Execute(w, data); err != nil {
+		http.Error(w, "500 internal server error", http.StatusInternalServerError)
+	}
 }
 
 func formatBytes(size int64) string {

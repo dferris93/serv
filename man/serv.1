@@ -1,14 +1,24 @@
-.TH SERV 1 "November 28, 2026" "serv" "User Commands"
+.TH SERV 1 "December 19, 2026" "serv" "User Commands"
 .SH NAME
 serv \- lightweight HTTP/HTTPS file server with access controls
 .SH SYNOPSIS
 .B serv
 .RI [ options ]
+.br
+.B serv \-hashpassword
+.br
+.B serv \-linkkey
+.I file
+.B \-linkttl
+.I duration
+.RB ( \-downloadlink " | " \-uploadlink )
+.I url
 .SH DESCRIPTION
-serv is a lightweight Go HTTP/HTTPS file server for sharing a directory.
-It provides TLS (including optional mTLS), basic auth with per-directory
-\&.htaccess overrides, IP allowlists, custom response headers, redirects, and a
-custom directory listing.
+By default, serv shares the current directory at http://127.0.0.1:8889/
+and disables uploads. It supports HTTPS, client certificates, Basic auth,
+resumable uploads, write-only drops and one-time downloads.
+The password hashing and link signing commands print their results
+and exit without starting a server.
 .PP
 By default, serv blocks path traversal, symlink and hardlink escapes and
 dotfiles. It always protects .htaccess. Configured TLS cert/key/CA files
@@ -30,19 +40,50 @@ Port to listen on. Default is 8889.
 IP address to listen on. Default is 127.0.0.1. An explicitly empty address
 is an error.
 .TP
+.BR \-transfertimeout " " \fIDURATION\fR
+Maximum wait per request body read or response write. Default is 30s.
+Each read and bounded write gets a fresh deadline.
+An active transfer can take longer than this interval.
+Use a duration such as 1m, or 0 to disable the transfer timeout.
+Request headers and idle keep-alive connections have separate timeouts.
+.TP
+.BR \-bandwidth " " \fIN\fR
+Limit combined upload and download body bytes per second per socket peer IP.
+Default is 0 for unlimited.
+For example, 1048576 allows 1 MiB/s across all requests for that IP.
+Server pacing delays do not count toward the transfer timeout.
+.TP
+.BR \-maxconnections " " \fIN\fR
+Cap simultaneous connections per socket peer IP.
+Default is 0 for unlimited.
+TCP and QUIC share the cap. Excess connections are refused before HTTP.
+TLS handshakes and idle keep-alives count toward this limit.
+Multiplexed requests on one connection share a slot.
+Both limits ignore forwarded headers, so clients behind one proxy or NAT
+share its limits.
+.TP
 .BR \-log " " \fIPATH\fR
 Log file path. Empty writes to stdout.
 Use a dedicated file outside upload staging and recovery directories.
 A regular log destination must have a single link and
 must be distinct from TLS files and credential files.
-Diagnostics directed into a protected input are suppressed. When stdout or stderr
-is an existing regular file, serv appends records to it.
+Diagnostics directed into a protected input are suppressed.
+When stdout or stderr is an existing regular file, serv appends records to it.
 .TP
 .BR \-dir " " \fIPATH\fR
 Directory to serve. Default is the current working directory. An explicitly
 empty path is an error.
 If the directory is renamed or replaced, serv continues to use the directory
 it opened at startup. Restart serv to use the replacement.
+.TP
+.BR \-compress
+Negotiate Zstandard (zstd) or gzip for public text files, JSON, XML,
+JavaScript and WebAssembly. Equal weights prefer zstd.
+Listings, private transfers, one-time files and ranges stay uncompressed.
+Each encoded snapshot has its own strong ETag. Request
+.B "Accept-Encoding: identity"
+for the ETag used with range requests and conditional uploads.
+Large files stream without a precomputed compressed length or ETag.
 .TP
 .BR \-cacert " " \fIPATH\fR
 Path to CA certificate file for TLS (optional). When
@@ -54,9 +95,20 @@ Path to host certificate file for TLS (optional).
 .TP
 .BR \-key " " \fIPATH\fR
 Path to private key file for TLS (optional).
+After replacing both files, send SIGHUP to the HTTPS server to reload the
+certificate and key for new handshakes. Existing connections continue.
+On error the previous pair stays active. Check stderr for the result.
+Keep renewal files outside the served tree.
+Changing the trusted CA bundle requires a restart.
 .TP
 .BR \-mtls
 Require client certificate for TLS. Requires \-cert, \-key, and \-cacert.
+.TP
+.BR \-http3
+Add HTTP/3 over QUIC with TLS 1.3 on the same UDP port as HTTPS on TCP.
+Requires \-cert and \-key. Startup fails if either port is unavailable.
+HTTPS advertises HTTP/3 using Alt-Svc. QUIC early data is disabled.
+Both transports share access controls and per-IP limits.
 .TP
 .BR \-username " " \fIUSER\fR
 Username for basic auth (optional). Supports
@@ -71,8 +123,50 @@ Password for basic auth (optional). Supports
 or
 .B file:/path/to/file
 for JSON credentials.
-If either \-username or \-password is set, both must resolve to non-empty
-values or startup fails.
+Provide a nonempty username with either a password or a bcrypt hash.
+.TP
+.BR \-passwordhash " " \fIHASH\fR
+Use a bcrypt hash for Basic Auth. Accepts a literal, env:VAR, or file:PATH
+to a JSON file containing passwordhash. Requires \-username and conflicts
+with \-password. Accepts $2a$, $2b$, or $2y$ at costs 04 through 16.
+Use HTTPS to protect credentials during transmission.
+.TP
+.BR \-hashpassword
+Read a single password of 1 to 72 bytes from standard input with terminal
+echo disabled. A final LF or CRLF on piped input is optional. Write its
+bcrypt hash at cost 10 to standard output and exit. Use this option alone.
+.TP
+.BR \-users " " \fIPATH\fR
+Read a nonempty JSON object mapping unique usernames to bcrypt hashes at
+startup. Names are case-sensitive and cannot be empty or contain a colon,
+control characters or surrounding whitespace. Use \-hashpassword to generate
+each hash. Conflicts with \-username, \-password and \-passwordhash.
+.TP
+.BR \-linkkey " " \fIFILE\fR
+Require signed file URLs for all requests on this listener. Read exactly 32
+random bytes from a protected file at startup. Generate once with
+.B openssl rand \-out links.key 32
+under umask 077 outside the served tree. Existing access controls apply.
+Directory browsing and redirects are unavailable. Query strings are omitted
+from access logs. Use HTTPS and keep links out of proxy logs.
+.TP
+.BR \-downloadlink " " \fIURL\fR
+Use only with \-linkkey and \-linkttl. Print a signed absolute HTTP(S) URL
+for a file and exit. Download links permit GET and HEAD. Responses use an
+attachment disposition. Use a URL without credentials, query or fragment.
+The public host, non-default port and escaped path must reach serv unchanged.
+.TP
+.BR \-uploadlink " " \fIURL\fR
+Use only with \-linkkey and \-linkttl. Print a signed absolute file URL for
+a browser upload or raw POST and exit. The URL chooses the filename.
+Uploads still require \-upload or \-otu. HEAD is limited to progress queries
+for this link. An HTML browser sees a single-file form.
+.TP
+.BR \-linkttl " " \fIDURATION\fR
+Validity of the issued link, for example 30m. Minimum 1ms.
+Links may be reused until expiration subject to ordinary transfer rules.
+Each request, including each resumable chunk, must start before expiry.
+Use the same link to resume. Restart with a new key to revoke all links.
 .TP
 .BR \-insecure
 Allow symlink targets outside the served directory. A multiply-linked file
@@ -91,7 +185,8 @@ allowlist is an error.
 HTTP headers to include in the response. Can specify multiple.
 .TP
 .BR \-redirect " " \fIFROM:TO\fR
-Redirect this exact URL path to a destination. The source must start with a slash.
+Redirect this exact URL path to a destination.
+The source must start with a slash.
 Invalid destinations, missing separators and control characters stop startup.
 Can specify multiple.
 .TP
@@ -118,8 +213,21 @@ Ambiguous or malformed content types return HTTP 400.
 Ordinary filename POSTs support If-None-Match: * for create-only uploads.
 With overwriting enabled, If-Match with an ETag from GET or HEAD requires
 matching file contents. If-Unmodified-Since has one-second precision. Repeated
-If-Unmodified-Since fields return HTTP 400. An unsatisfied precondition returns HTTP 412. One-time uploads reject
-write preconditions. Content-Range on a request returns HTTP 400.
+If-Unmodified-Since fields return HTTP 400.
+An unsatisfied precondition returns HTTP 412.
+One-time uploads reject write preconditions.
+Content-Range on a request requires \-resume.
+.TP
+.BR \-resume
+Enable resumable POSTs for ordinary uploads and write-only drops.
+Send ordered Content-Range: bytes START-END/TOTAL chunks with a fresh random
+32-digit hexadecimal Serv-Upload-ID per file. Use the same path, credentials,
+ID and preconditions across requests. The upload size limit applies to TOTAL.
+Partial POSTs and HEAD with the ID return HTTP 204 and Serv-Upload-Offset
+for the next chunk. Only the final HTTP 201 confirms storage.
+The browser chunks files larger than 4 MiB and can retry interrupted chunks.
+Each process holds at most 64 anonymous temporary files for resumption.
+Sessions expire after 15 idle minutes or on restart.
 .TP
 .BR \-uploadmaxmb " " \fIN\fR
 Maximum size per uploaded file in MiB (optional). Default is 100.
@@ -167,8 +275,9 @@ abort that response after headers have been sent.
 One-time consumption requires Linux read leases and permission to prepare a
 private recovery directory next to the file. When preparation fails or the
 filesystem reports a restriction such as an immutable file or a mount boundary,
-serv returns HTTP 503 before sending file contents. Interrupted cleanup can leave the file
-under its original basename in an adjacent .serv-upload-hold-* directory.
+serv returns HTTP 503 before sending file contents.
+Interrupted cleanup can leave the file under its original basename
+in an adjacent .serv-upload-hold-* directory.
 .TP
 .BR \-otu " " \fIPATH\fR
 Directory that accepts one-time uploads and blocks downloads.
@@ -185,15 +294,17 @@ another check is active, retry after the delay in the Retry-After header.
 The upload returns HTTP 503 in this case.
 .SH HTACCESS
 If a .htaccess file exists in a directory (or any parent up to the served root),
-its username/password override the CLI \-username/\-password for that subtree.
+its credentials override global credentials for that subtree.
 Requests through symlinks must satisfy the credentials for each alias and the
 final target. Each uses the CLI credentials when its subtree has no override.
 With \-insecure, external targets inherit their nearest .htaccess file
 along the target's filesystem path.
 An invalid .htaccess entry blocks the subtree. A symlink used to share
 credentials must point to a file also named .htaccess.
-The format supports username/password entries with ':' or '=' delimiters
-(e.g. "username: admin"). .htaccess is never served to clients.
+Use one username and one password or passwordhash with ':' or '=' delimiters
+(e.g. "username: admin"). To allow multiple users, use a single users:
+line containing the JSON object described under \-users. Mixing formats or
+duplicating entries blocks the subtree. .htaccess is never served to clients.
 .SH SECURITY
 By default, serv rejects path traversal, symlink escapes, and hardlinks.
 It hides dotfiles and sensitive TLS files from listings and direct access.

@@ -39,7 +39,7 @@ func fileVersionMatches(file *os.File, expected os.FileInfo) bool {
 	return err == nil && sameVersion(expected, info) && sameChangeTime(expected, info)
 }
 
-func serveFileContent(w http.ResponseWriter, r *http.Request, opened *openedPath) {
+func serveFileContent(w http.ResponseWriter, r *http.Request, opened *openedPath, snapshotEncoding string) {
 	// ServeContent uses the first field line for each condition. Entity-tag
 	// lists can span lines, and overlooking a match can consume a one-time file.
 	for _, field := range []string{"If-Match", "If-None-Match"} {
@@ -66,6 +66,16 @@ func serveFileContent(w http.ResponseWriter, r *http.Request, opened *openedPath
 	// the verified metadata, even if a local writer is changing a large file.
 	var source io.ReadSeeker = io.NewSectionReader(opened.file, 0, opened.info.Size())
 	if tag != "" {
+		if snapshotEncoding != "" {
+			var buf bytes.Buffer
+			encoder := newEncoder(&buf, snapshotEncoding)
+			if _, err := encoder.Write(data); err != nil || encoder.Close() != nil {
+				http.Error(w, "compression failed", http.StatusInternalServerError)
+				return
+			}
+			data = buf.Bytes()
+			tag = fmt.Sprintf(`"%x"`, sha256.Sum256(data))
+		}
 		w.Header().Set("ETag", tag)
 		source = bytes.NewReader(data)
 	} else {
@@ -148,6 +158,7 @@ func (w rejectedRangeResponse) WriteHeader(status int) {
 // before its bytes reach the client, including multipart range responses.
 type streamingResponse struct {
 	http.ResponseWriter
+	encoder   io.WriteCloser
 	file      *openedPath
 	expected  int64
 	written   int64
@@ -176,7 +187,11 @@ func (w *streamingResponse) Write(p []byte) (int, error) {
 		w.changed = true
 		return 0, fmt.Errorf("file changed during delivery")
 	}
-	n, err := w.ResponseWriter.Write(p)
+	var dst io.Writer = w.ResponseWriter
+	if w.committed && w.encoder != nil {
+		dst = w.encoder
+	}
+	n, err := dst.Write(p)
 	w.written += int64(n)
 	return n, err
 }
@@ -185,9 +200,15 @@ func (w *streamingResponse) Write(p []byte) (int, error) {
 // errors and conditional responses generated inside http.ServeContent.
 type responsePolicy struct {
 	http.ResponseWriter
-	configured map[string]string
-	private    bool
-	committed  bool
+	quicHead      bool
+	varyEncoding  bool
+	encoding      string
+	streamEncoded bool
+	configured    map[string]string
+	private       bool
+	signed        bool
+	attachment    bool
+	committed     bool
 }
 
 func (w *responsePolicy) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -214,6 +235,16 @@ func (w *responsePolicy) WriteHeader(status int) {
 			}
 		}
 	}
+	if w.varyEncoding && !hasDirective(strings.Join(header.Values("Vary"), ","), "*", "Accept-Encoding") {
+		header.Add("Vary", "Accept-Encoding")
+	}
+	if status == http.StatusOK && w.encoding != "" {
+		header.Set("Content-Encoding", w.encoding)
+		header.Del("Accept-Ranges")
+		if w.streamEncoded {
+			header.Del("Content-Length")
+		}
+	}
 	if status >= 400 {
 		header.Del("Content-Encoding")
 		header.Del("Etag")
@@ -223,11 +254,22 @@ func (w *responsePolicy) WriteHeader(status int) {
 			header.Del("Content-Range")
 		}
 	}
+	if w.signed {
+		header.Set("Referrer-Policy", "no-referrer")
+		if w.attachment && status < 400 {
+			header.Set("Content-Disposition", "attachment")
+		}
+	}
 	if status >= 400 || w.private {
 		header.Set("Cache-Control", "no-store")
 	} else if header.Get("Cache-Control") == "" {
 		// A later request can see different .htaccess or filesystem policy.
 		header.Set("Cache-Control", "no-cache")
+	}
+	// quic-go otherwise infers a zero length from HEAD's empty body.
+	// A nil value suppresses this inference without sending a length.
+	if w.quicHead && header.Get("Content-Length") == "" {
+		header["Content-Length"] = nil
 	}
 	w.ResponseWriter.WriteHeader(status)
 }

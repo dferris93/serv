@@ -162,7 +162,7 @@ func (h *Handler) serveOneTimeDownload(rw *logging.ResponseWriter, r *http.Reque
 			delivery.held.close()
 		}
 	}()
-	serveFileContent(delivery, r, opened)
+	serveFileContent(delivery, r, opened, "")
 	if delivery.err != nil {
 		h.Logger.Printf("One-time download %q unavailable: %v", key, delivery.err)
 	}
@@ -359,7 +359,7 @@ func (h *Handler) checkConsumptionPolicy(r *http.Request, opened *openedPath) er
 	if err := h.checkReadACLs(r.Context(), opened.requestedRel, rel, aliases, opened.info); err != nil {
 		return err
 	}
-	policy := security.RequestContext{Req: r, Tree: h.Tree, RelPath: opened.requestedRel, Username: h.Username, Password: h.Password}
+	policy := h.authContext(r, opened.requestedRel)
 	if security.CheckResolvedAuth(&policy, rel) != nil {
 		return fmt.Errorf("retained file because download authorization changed")
 	}

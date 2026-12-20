@@ -119,7 +119,7 @@ func TestStaleLargeFileMetadataFailsBeforeHeaders(t *testing.T) {
 	}
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		w := httptest.NewRecorder()
-		serveFileContent(w, httptest.NewRequest(method, "/report", nil), opened)
+		serveFileContent(w, httptest.NewRequest(method, "/report", nil), opened, "")
 		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Content-Length") != "" {
 			t.Fatalf("%s published stale metadata: %d %v", method, w.Code, w.Header())
 		}

@@ -8,10 +8,7 @@ import (
 	"serv/internal/security"
 )
 
-func Configure(CAcertFile string, certFile string, keyFile string, clientCertAuth bool, protected ...security.SensitiveFile) (*tls.Config, error) {
-	if clientCertAuth && CAcertFile == "" {
-		return nil, fmt.Errorf("-mtls requires -cacert")
-	}
+func loadPair(certFile, keyFile string, protected []security.SensitiveFile) (*tls.Certificate, error) {
 	certPEM, err := security.ReadConfigInput(certFile, protected)
 	if err != nil {
 		return nil, fmt.Errorf("loading certificate: %w", err)
@@ -22,11 +19,22 @@ func Configure(CAcertFile string, certFile string, keyFile string, clientCertAut
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
-		return nil, fmt.Errorf("loading certificate and key: %w", err)
+		// The parser may include input text such as arbitrary PEM labels.
+		return nil, fmt.Errorf("invalid TLS certificate or mismatched private key")
 	}
+	return &cert, nil
+}
 
+func Configure(CAcertFile string, certFile string, keyFile string, clientCertAuth bool, protected ...security.SensitiveFile) (*tls.Config, error) {
+	if clientCertAuth && CAcertFile == "" {
+		return nil, fmt.Errorf("-mtls requires -cacert")
+	}
+	cert, err := loadPair(certFile, keyFile, protected)
+	if err != nil {
+		return nil, err
+	}
 	tlsConfig := &tls.Config{
-		Certificates: []tls.Certificate{cert},
+		Certificates: []tls.Certificate{*cert},
 		MinVersion:   tls.VersionTLS12,
 	}
 

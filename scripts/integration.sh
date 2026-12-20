@@ -114,7 +114,6 @@ generate_certs() {
   cat >"${TMP_DIR}/server.cnf" <<'EOF'
 [ req ]
 distinguished_name = dn
-req_extensions = req_ext
 prompt = no
 
 [ dn ]
@@ -123,6 +122,7 @@ CN = 127.0.0.1
 [ req_ext ]
 subjectAltName = @alt_names
 extendedKeyUsage = serverAuth
+authorityKeyIdentifier = keyid:always
 
 [ alt_names ]
 DNS.1 = localhost
@@ -144,6 +144,8 @@ EOF
 
   openssl genrsa -out "${TLS_DIR}/ca.key" 2048 >/dev/null 2>&1
   openssl req -x509 -new -nodes -key "${TLS_DIR}/ca.key" -sha256 -days 1 \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -addext 'subjectKeyIdentifier=hash' \
     -subj "/CN=serv test ca" -out "${TLS_DIR}/ca.pem" >/dev/null 2>&1
 
   openssl genrsa -out "${TLS_DIR}/server.key" 2048 >/dev/null 2>&1
@@ -168,6 +170,8 @@ EOF
   cat >"$pki/issuer.cnf" <<'EOF'
 basicConstraints = critical,CA:TRUE,pathlen:0
 keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
 EOF
   openssl x509 -req -in "$pki/issuer.csr" -CA "$TLS_DIR/ca.pem" -CAkey "$TLS_DIR/ca.key" \
     -CAcreateserial -days 1 -extfile "$pki/issuer.cnf" -out "$pki/issuer.pem" >/dev/null 2>&1
@@ -434,6 +438,21 @@ main() {
   log "testing CLI help, invalid configurations and protected startup inputs"
   python3 "$ROOT_DIR/scripts/integration/startup.py" "$BIN_PATH"
 
+  log "testing transfer timeouts"
+  start_server_retry -transfertimeout 500ms -upload
+  run_cases timeouts
+  stop_server
+
+  log "testing per-IP connection and bandwidth limits"
+  start_server_retry -maxconnections 2 -bandwidth 65536 -transfertimeout 400ms -trustproxyheaders -upload
+  run_cases limits
+  stop_server
+
+  log "testing negotiated compression, validators and raw ranges"
+  start_server_retry -compress -header "Vary: Origin"
+  run_cases reads Compression
+  stop_server
+
   log "testing HTTP"
   local port
   start_server_retry -filter "*.log" -filter archives -redirect "/r:https://example.com" \
@@ -649,7 +668,8 @@ main() {
   stop_server
 
   log "testing replacement, verification budgets and unlimited upload size"
-  start_server_retry -upload -uploadmaxmb 1 -redirect "/uploads/browser-redirect:/uploads/redirected"
+  start_server_retry -upload -resume -uploadmaxmb 9 -otu drop -redirect "/uploads/browser-redirect:/uploads/redirected"
+  run_cases uploads Resumable
   run_cases uploads Browser
   stop_server
 
@@ -658,6 +678,14 @@ main() {
   stop_server
   start_server_retry -upload -uploadoverwrite -uploadmaxmb 0
   run_cases uploads Unlimited
+  stop_server
+
+  log "testing signed download and upload URLs"
+  local signed_site="$TMP_DIR/signed"
+  mkdir -p "$signed_site/drop" "$signed_site/once"
+  openssl rand -out "$signed_site/link.key" 32
+  start_server_retry -dir "$signed_site" -linkkey "$signed_site/link.key" -upload -resume -otu drop -otd once -filter blocked
+  SITE_DIR="$signed_site" SERV_TEST_BIN="$BIN_PATH" run_cases links
   stop_server
 
   log "testing a renamed serving root"
@@ -678,6 +706,64 @@ main() {
   stop_server
   unset SERV_AUTH_USER
   unset SERV_AUTH_PASS
+
+  log "testing bcrypt generation, authentication and directory overrides"
+  local pass_hash pass_url
+  pass_hash="$(printf '%s\n' 'fixture' | "$BIN_PATH" -hashpassword)"
+  printf '{"passwordhash":"%s"}\n' "$pass_hash" >"$SITE_DIR/hash.json"
+  mkdir "$SITE_DIR/hashed"
+  printf 'user: local\npasswordhash: %s\n' "$pass_hash" >"$SITE_DIR/hashed/.htaccess"
+  printf 'local' >"$SITE_DIR/hashed/file"
+  start_server_retry -username reader -passwordhash "file:$SITE_DIR/hash.json" -upload -uploadoverwrite
+  pass_url="http://127.0.0.1:$SERVER_PORT"
+  wait_for_status 401 "$pass_url/hello.txt"
+  expect_status 401 "$pass_url/hello.txt" -u reader:wrong
+  expect_body hello "$pass_url/hello.txt" -u reader:fixture
+  expect_status 404 "$pass_url/hash.json" -u reader:fixture
+  expect_status 404 "$pass_url/hash.json" -u reader:fixture --data-binary replacement
+  expect_listing_absent hash.json "$pass_url/" -u reader:fixture
+  expect_status 401 "$pass_url/hashed/file" -u reader:fixture
+  expect_body local "$pass_url/hashed/file" -u local:fixture
+  expect_status 201 "$pass_url/hashed/uploaded" -u local:fixture --data-binary contents
+  printf 'password: fixture\n' >>"$SITE_DIR/hashed/.htaccess"
+  expect_status 404 "$pass_url/hashed/file" -u local:fixture
+  stop_server
+
+  log "testing multiple users, protected user file and subtree credentials"
+  local second_hash
+  second_hash="$(printf '%s\n' 'other' | "$BIN_PATH" -hashpassword)"
+  printf '{"alice":"%s","bob":"%s"}\n' "$pass_hash" "$second_hash" >"$SITE_DIR/users.json"
+  printf 'users: {"carol":"%s","bob":"%s"}\n' "$pass_hash" "$second_hash" >"$SITE_DIR/hashed/.htaccess"
+  start_server_retry -users "$SITE_DIR/users.json" -upload -uploadoverwrite -resume
+  pass_url="http://127.0.0.1:$SERVER_PORT"
+  wait_for_status 401 "$pass_url/hello.txt"
+  expect_body hello "$pass_url/hello.txt" -u alice:fixture
+  expect_status 401 "$pass_url/hello.txt" -u bob:fixture
+  expect_status 401 "$pass_url/hello.txt" -u carol:fixture
+  expect_status 201 "$pass_url/uploads/multiple-users" -u bob:other --data-binary published
+  expect_body published "$pass_url/uploads/multiple-users" -u alice:fixture
+  # Both accounts can write this target. Only the initiating account can
+  # inspect or continue a partial upload, even with the same upload ID.
+  local resume_url="$pass_url/uploads/owned" resume_id="Serv-Upload-ID: 00112233445566778899aabbccddeeff"
+  expect_status 204 "$resume_url" -u alice:fixture -H "$resume_id" -H 'Content-Range: bytes 0-2/6' --data-binary abc
+  expect_status 404 "$resume_url" -u bob:other -H "$resume_id" --head
+  expect_status 409 "$resume_url" -u bob:other -H "$resume_id" -H 'Content-Range: bytes 3-5/6' --data-binary xyz
+  expect_file_absent "$SITE_DIR/uploads/owned"
+  expect_status 201 "$resume_url" -u alice:fixture -H "$resume_id" -H 'Content-Range: bytes 3-5/6' --data-binary def
+  expect_file_content abcdef "$SITE_DIR/uploads/owned"
+  expect_status 404 "$pass_url/users.json" -u alice:fixture
+  expect_status 404 "$pass_url/users.json" -u bob:other --data-binary replacement
+  expect_listing_absent users.json "$pass_url/" -u bob:other
+  expect_status 401 "$pass_url/hashed/file" -u alice:fixture
+  expect_body local "$pass_url/hashed/file" -u carol:fixture
+  expect_body protected "$pass_url/protected/secret.txt" -u ht:pass
+  if [[ "$SYMLINK_READY" == 1 ]]; then
+    ln -s hashed/file "$SITE_DIR/users-link"
+    expect_status 401 "$pass_url/users-link" -u alice:fixture
+    expect_status 401 "$pass_url/users-link" -u carol:fixture
+    expect_body local "$pass_url/users-link" -u bob:other
+  fi
+  stop_server
 
   log "testing basic auth via file"
   cat >"${SITE_DIR}/auth.json" <<'EOF'
@@ -732,6 +818,7 @@ EOF
   start_server_retry -cert "${TLS_DIR}/server.pem" -key "${TLS_DIR}/server.key" -insecure -allowdotfiles -upload -uploadoverwrite
   port="${SERVER_PORT}"
   wait_for_url "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem"
+  expect_no_header Alt-Svc "https://127.0.0.1:${port}/hello.txt" --cacert "$TLS_DIR/ca.pem"
   expect_body "hello" "https://127.0.0.1:${port}/hello.txt" --cacert "${TLS_DIR}/ca.pem"
   expect_listing_absent "server.pem" "https://127.0.0.1:${port}/tls/" --cacert "${TLS_DIR}/ca.pem"
   expect_listing_absent "server.key" "https://127.0.0.1:${port}/tls/" --cacert "${TLS_DIR}/ca.pem"
@@ -791,6 +878,34 @@ EOF
   expect_status 401 "$url" "${client_options[@]}"
   expect_body hello "$url" "${client_options[@]}" -u reader:fixture
   expect_tls_failure "$url" --cacert "$TLS_DIR/ca.pem" --cert "$pki/untrusted.pem" --key "$pki/untrusted.key"
+  stop_server
+
+  log "testing HTTP/3 over QUIC with mTLS and TCP fallback"
+  start_server_retry -cert "$TLS_DIR/server.pem" -key "$TLS_DIR/server.key" \
+    -mtls -cacert "$TLS_DIR/ca.pem" -http3 -upload -maxconnections 3
+  url="https://127.0.0.1:$SERVER_PORT"
+  expect_header Alt-Svc "h3=\":$SERVER_PORT\"; ma=86400" "$url/hello.txt" "${client_options[@]}"
+  (cd "$ROOT_DIR" && SERV_TEST_HTTP3="$url" SERV_TEST_TLS="$TLS_DIR" \
+    go test -count=1 -run '^TestLiveHTTP3$' ./scripts/integration)
+  grep -q 'POST /uploads/http3.txt HTTP/3.0' "$LOG_FILE" || fail "missing HTTP/3 access log"
+  stop_server
+
+  log "testing HTTP/3 HEAD for streamed compression and directory listings"
+  python3 -c 'import sys; sys.stdout.buffer.write(b"x" * (2 << 20))' >"$SITE_DIR/large.txt"
+  start_server_retry -cert "$TLS_DIR/server.pem" -key "$TLS_DIR/server.key" -http3 -compress
+  (cd "$ROOT_DIR" && SERV_TEST_HTTP3_HEAD="https://127.0.0.1:$SERVER_PORT" SERV_TEST_TLS="$TLS_DIR" \
+    go test -count=1 -run '^TestLiveHTTP3Head$' ./scripts/integration)
+  stop_server
+
+  log "testing SIGHUP certificate rotation with mTLS"
+  local rotation="$SITE_DIR/rotation"
+  mkdir "$rotation"
+  cp "$TLS_DIR/server.key" "$rotation/active.key"
+  cp "$TLS_DIR/server.pem" "$rotation/active.pem"
+  start_server_retry -cert "$rotation/active.pem" -key "$rotation/active.key" \
+    -mtls -cacert "$TLS_DIR/ca.pem" -upload -uploadoverwrite
+  SERV_TEST_PID="$SERVER_PID" run_cases reload
+  expect_tls_failure "https://127.0.0.1:$SERVER_PORT/hello.txt" --cacert "$TLS_DIR/ca.pem"
   stop_server
 
   log "integration checks passed"

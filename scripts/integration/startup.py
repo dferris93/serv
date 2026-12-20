@@ -40,12 +40,15 @@ class Startup(unittest.TestCase):
     def test_documented_options_match_help(self):
         result = self.run_serv("-h")
         self.assertEqual(result.returncode, 0)
-        flags = set(re.findall(r"^  (-[a-z]+)\b", result.stderr, re.MULTILINE))
+        flags = set(re.findall(r"^  (-[a-z][a-z0-9-]*)\b", result.stderr, re.MULTILINE))
         self.assertTrue(flags)
         repo = Path(__file__).resolve().parents[2]
         readme = (repo / "README.md").read_text()
-        documented = set(re.findall(r"^\| `(-[a-z]+)\b", readme, re.MULTILINE))
+        documented = set(re.findall(r"^\| `(-[a-z][a-z0-9-]*)\b", readme, re.MULTILINE))
         self.assertEqual(documented, flags)
+        manual = (repo / "man/serv.1").read_text()
+        options = set(re.findall(r"^\.TP\n\.BR? \\(-[a-z][a-z0-9-]*)\b", manual, re.MULTILINE))
+        self.assertEqual(options, flags)
         agent_guide = (repo / "AGENTS.md").read_text()
         for flag in flags:
             self.assertIn(f"`{flag}`", agent_guide)
@@ -54,6 +57,9 @@ class Startup(unittest.TestCase):
         cases = [
             (["site"], "unexpected positional arguments"),
             (["-unknown"], "flag provided but not defined"),
+            (["-transfertimeout", "-1s"], "must not be negative"),
+            (["-maxconnections", "-1"], "must not be negative"),
+            (["-bandwidth", "-1"], "must not be negative"),
             (["-port", "invalid"], "invalid value"),
             (["-port", "65536"], "Error starting server"),
             (["-ip", "[127.0.0.1]"], "IPv6"),
@@ -76,11 +82,28 @@ class Startup(unittest.TestCase):
             (["-otu", str(self.root)], "one-time upload"),
             (["-otd", "drop", "-otu", "drop/sub"], "overlaps"),
             (["-cert", "invalid"], "both -cert and -key"),
+            (["-http3"], "-http3 requires -cert and -key"),
             (["-key", "invalid"], "both -cert and -key"),
             (["-cacert", "invalid"], "-cacert requires"),
             (["-mtls", "-cert", "invalid", "-key", "invalid"], "-mtls requires"),
             (["-cert", "invalid", "-key", "invalid"], "Error configuring TLS"),
             (["-username", "reader"], "both username and password"),
+            (["-users", "creds"], "invalid -users file"),
+            (["-users", "site"], "regular"),
+            (["-users", "creds", "-log", "creds"], "shares a file"),
+            (["-users", "creds", "-username", "reader"], "-users conflicts"),
+            (["-users", "creds", "-password", "test"], "-users conflicts"),
+            (["-users", "creds", "-passwordhash", "invalid"], "-users conflicts"),
+            (["-linkkey", "creds"], "32 random bytes"),
+            (["-linkttl", "1h"], "requires"),
+            (["-linkttl", "0"], "at least 1ms"),
+            (["-downloadlink", "http://example.org/report"], "use exactly"),
+            (["-hashpassword"], "must be used alone"),
+            (["-passwordhash", "invalid"], "requires -username"),
+            (["-username", "reader", "-passwordhash", "invalid"], "invalid bcrypt hash"),
+            (["-username", "reader", "-passwordhash", "file:creds"], "passwordhash missing"),
+            (["-username", "reader", "-password", "fixture", "-passwordhash", "invalid"], "conflicts"),
+            (["-log", "creds", "-username", "reader", "-passwordhash", "file:creds"], "shares a file"),
             (["-password", "env:SERV_TEST_MISSING"], "not set"),
             (["-username", "file:invalid", "-password", "test"], "as JSON"),
             (["-username", "reader", "-password", "file:partial"], "password missing"),
@@ -88,8 +111,8 @@ class Startup(unittest.TestCase):
             (["-log", "creds", "-username", "file:creds", "-password", "file:creds"], "shares a file"),
             (["-log", "site"], "Error opening log file"),
         ]
-        for flag in ("-dir", "-ip", "-username", "-password", "-cert", "-key", "-cacert",
-                     "-otu", "-otd"):
+        for flag in ("-dir", "-ip", "-username", "-password", "-passwordhash", "-users", "-cert", "-key", "-cacert",
+                     "-otu", "-otd", "-linkkey", "-downloadlink", "-uploadlink"):
             cases.append(([flag, ""], "nonempty"))
         for args, reason in cases:
             with self.subTest(args=args):
@@ -105,7 +128,11 @@ class Startup(unittest.TestCase):
             result = self.run_serv("-username", "file:creds", "-password", "file:creds",
                                    stdout=out, stderr=out)
             self.assertEqual(result.returncode, 1)
+            result = self.run_serv("-unknown", "-passwordhash=file:creds", stderr=out)
+            self.assertEqual(result.returncode, 2)
             result = self.run_serv("-unknown", "-username=file:creds", stderr=out)
+            self.assertEqual(result.returncode, 2)
+            result = self.run_serv("-unknown", "-users=creds", stderr=out)
             self.assertEqual(result.returncode, 2)
         self.assertEqual(path.read_bytes(), original)
         result = self.run_serv("-username", "file:missing", "-password", "file:missing",
@@ -113,6 +140,18 @@ class Startup(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("protected inputs", result.stderr)
         self.assertFalse((self.root / "missing").exists())
+
+    def test_link_key_output_protection(self):
+        path = self.root / "link.key"
+        key = os.urandom(32)
+        path.write_bytes(key)
+        alias = self.root / "alias"
+        os.link(path, alias)
+        with alias.open("ab") as out:
+            result = subprocess.run([binary, "-linkkey", str(path), "-uploadlink", "http://example.org/reply",
+                                     "-linkttl", "1h"], stdout=out, stderr=out, timeout=4)
+            self.assertEqual(result.returncode, 1)
+        self.assertEqual(path.read_bytes(), key)
 
     def test_inherited_log_records_survive_startup(self):
         # Service managers can pass two open descriptors for a persistent log.

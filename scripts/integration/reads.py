@@ -1,4 +1,5 @@
 import base64
+import gzip
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,39 @@ class Links(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag == "a":
             self.hrefs.append(dict(attrs)["href"])
+
+
+class Compression(ServerCase):
+    def test_content_codings(self):
+        path = self.site / "compressed.txt"
+        self.addCleanup(path.unlink, missing_ok=True)
+        raw = b"readme\n" * 1024
+        path.write_bytes(raw)
+        url = "/" + path.name
+        gzip_headers = {"Accept-Encoding": "gzip, zstd;q=0.5"}
+        fields, data = self.request("GET", url, 200, headers=gzip_headers)
+        self.assertEqual(fields["Content-Encoding"], "gzip")
+        self.assertEqual(gzip.decompress(data), raw)
+        self.assertEqual(fields["ETag"], f'"{digest(data)}"')
+        vary = ",".join(fields.get_all("Vary"))
+        self.assertIn("Origin", vary)
+        self.assertIn("Accept-Encoding", vary)
+        head, _ = self.request("HEAD", url, 200, headers=gzip_headers)
+        self.assertEqual(head["Content-Length"], str(len(data)))
+        self.assertEqual(head["ETag"], fields["ETag"])
+        self.request("GET", url, 304, headers={**gzip_headers, "If-None-Match": fields["ETag"]})
+        self.request("GET", url, 412, headers={**gzip_headers, "If-Match": '"stale"'})
+        fields, data = self.request("GET", url, 200, headers={"Accept-Encoding": "zstd, gzip"})
+        self.assertEqual(fields["Content-Encoding"], "zstd")
+        self.assertTrue(data.startswith(bytes.fromhex("28b52ffd")))
+        fields, data = self.request("GET", url, 206, headers={**gzip_headers, "Range": "bytes=1-2"})
+        self.assertNotIn("Content-Encoding", fields)
+        self.assertEqual(data, raw[1:3])
+        raw *= 200
+        path.write_bytes(raw)
+        fields, data = self.request("GET", url, 200, headers=gzip_headers)
+        self.assertNotIn("ETag", fields)
+        self.assertEqual(gzip.decompress(data), raw)
 
 
 class Public(ServerCase):

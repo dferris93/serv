@@ -1,15 +1,18 @@
 package main
 
 import (
-	"encoding/json"
+	jsonv1 "encoding/json"
+	"encoding/json/v2"
 	"flag"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"serv/internal/config"
@@ -30,6 +33,58 @@ func main() {
 		os.Exit(1)
 	}
 
+	if cfg.HashPassword {
+		if err := hashPassword(os.Stdin, os.Stdout, diagnostics.Writer()); err != nil {
+			log.Fatalf("Error hashing password: %v", err)
+		}
+		return
+	}
+
+	sensitiveFiles, err := security.ResolveSensitiveFiles(configurationInputs(cfg))
+	if err != nil {
+		log.Fatalf("Error configuring protected inputs: %v", err)
+	}
+	// Resolve inputs before creating a log, and compare the actual opened log
+	// descriptor before startup warnings or request records can reach it.
+	var protected []os.FileInfo
+	for _, input := range sensitiveFiles {
+		protected = append(protected, input.Info)
+	}
+	logging.ProtectDiagnostics(diagnostics, protected)
+	log.SetOutput(diagnostics.Writer())
+	flag.CommandLine.SetOutput(diagnostics.Writer())
+
+	var linkKey *security.LinkKey
+	if cfg.LinkKeyFile != "" {
+		linkKey, err = security.ReadLinkKey(cfg.LinkKeyFile, sensitiveFiles)
+		if err != nil {
+			log.Fatalf("Error reading -linkkey: %v", err)
+		}
+		if cfg.DownloadLink != "" || cfg.UploadLink != "" {
+			raw, purpose := cfg.DownloadLink, security.DownloadLink
+			if cfg.UploadLink != "" {
+				raw, purpose = cfg.UploadLink, security.UploadLink
+			}
+			link, err := linkKey.Issue(raw, purpose, time.Now().Add(cfg.LinkTTL))
+			if err != nil {
+				log.Fatal(err)
+			}
+			out, err := os.Stdout.Stat()
+			if err != nil {
+				log.Fatal(err)
+			}
+			for _, input := range protected {
+				if os.SameFile(out, input) {
+					log.Fatal("stdout shares a file with -linkkey")
+				}
+			}
+			if _, err := fmt.Println(link); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+	}
+
 	configuredRoot, err := security.AbsoluteConfigPath(cfg.Directory)
 	if err != nil {
 		log.Fatalf("Error getting working directory: %v", err)
@@ -47,19 +102,6 @@ func main() {
 	defer root.Close()
 	tree := security.Tree{Root: root, ConfiguredRoot: configuredRoot, AllowInsecure: cfg.AllowInsecure}
 
-	sensitiveFiles, err := security.ResolveSensitiveFiles(configurationInputs(cfg))
-	if err != nil {
-		log.Fatalf("Error configuring protected inputs: %v", err)
-	}
-	// Resolve inputs before creating a log, and compare the actual opened log
-	// descriptor before startup warnings or request records can reach it.
-	var protected []os.FileInfo
-	for _, input := range sensitiveFiles {
-		protected = append(protected, input.Info)
-	}
-	logging.ProtectDiagnostics(diagnostics, protected)
-	log.SetOutput(diagnostics.Writer())
-	flag.CommandLine.SetOutput(diagnostics.Writer())
 	logger, closeLog, err := logging.NewLogger(cfg.LogFile, protected...)
 	if err != nil {
 		log.Printf("Error opening log file: %v", err)
@@ -112,8 +154,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	credentialFileCache := map[string]basicAuthCredentials{}
-	username, password, err := resolveBasicAuthCredentials(logger, cfg.Username, cfg.Password, credentialFileCache, sensitiveFiles...)
+	creds, err := resolveBasicAuthCredentials(logger, cfg, sensitiveFiles...)
 	if err != nil {
 		log.Printf("Error configuring basic auth: %v", err)
 		os.Exit(1)
@@ -122,16 +163,21 @@ func main() {
 	h := &handler.Handler{
 		Tree:                tree,
 		AllowDotFiles:       cfg.AllowDotFiles,
+		Compress:            cfg.Compress,
 		AllowedIPs:          ipChecker,
 		Sensitive:           sensitiveFiles,
-		Username:            username,
-		Password:            password,
+		Username:            creds.Username,
+		Password:            creds.Password,
+		PasswordHash:        creds.PasswordHash,
+		Users:               creds.Users,
+		LinkKey:             linkKey,
 		Headers:             cfg.Headers,
 		Redirects:           cfg.Redirects,
 		FilterGlobs:         cfg.FilterGlobs,
 		RequestChecks:       security.DefaultRequestChecks(),
 		EntryFilters:        security.DefaultEntryFilters(),
 		UploadEnabled:       cfg.UploadEnabled,
+		Resume:              cfg.Resume,
 		UploadMaxBytes:      maxUploadBytes(cfg.UploadMaxMB),
 		UploadOverwrite:     cfg.UploadOverwrite,
 		OneTimeDownloadDirs: oneTimeDownloadDirs,
@@ -142,7 +188,9 @@ func main() {
 
 	host := strings.Trim(cfg.ListenIP, "[]") // Bracketed literals were validated in config.Parse.
 	addr := net.JoinHostPort(host, strconv.Itoa(cfg.Port))
-	server := newHTTPServer(addr, h)
+	limits := newClientLimits(cfg.MaxConnections, cfg.Bandwidth)
+	// Delays imposed by pacing must occur outside each network I/O deadline.
+	server := newHTTPServer(addr, withTransferTimeout(limits.limitBandwidth(h), cfg.TransferTimeout))
 
 	if cfg.CertFile != "" && cfg.KeyFile != "" {
 		config, err := tlsconfig.Configure(cfg.CACertFile, cfg.CertFile, cfg.KeyFile, cfg.ClientCertAuth, sensitiveFiles...)
@@ -150,15 +198,46 @@ func main() {
 			log.Printf("Error configuring TLS: %v", err)
 			os.Exit(1)
 		}
+		h.RotatedInputs = new(security.InputHistory)
+		reload := tlsconfig.EnableReload(config, cfg.CertFile, cfg.KeyFile, h.RotatedInputs)
+		stop := watchCertificate(reload)
+		defer stop()
 		server.TLSConfig = config
-		err = server.ListenAndServeTLS("", "")
-	} else {
-		err = server.ListenAndServe()
+	}
+
+	tcp, err := net.Listen("tcp", addr)
+	if err == nil {
+		listener := limits.listener(tcp)
+		if cfg.HTTP3 {
+			err = serveWithHTTP3(server, listener, limits)
+		} else if server.TLSConfig != nil {
+			err = server.ServeTLS(listener, "", "")
+		} else {
+			err = server.Serve(listener)
+		}
 	}
 
 	if err != nil {
 		log.Printf("Error starting server: %v", err)
 		os.Exit(1)
+	}
+}
+
+func watchCertificate(reload func() error) func() {
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() {
+		for range hup {
+			if err := reload(); err != nil {
+				log.Printf("TLS certificate reload failed, retaining previous pair: %v", err)
+				continue
+			}
+			log.Print("TLS certificate reloaded")
+		}
+	}()
+	return func() {
+		signal.Stop(hup)
+		close(hup)
 	}
 }
 
@@ -176,12 +255,12 @@ func startupDiagnostics(stderr *os.File, args []string) (*log.Logger, func() err
 				value = args[i+1]
 			}
 			switch name {
-			case "username", "password":
+			case "username", "password", "passwordhash":
 				var ok bool
 				if value, ok = strings.CutPrefix(value, "file:"); !ok {
 					continue
 				}
-			case "cert", "key", "cacert":
+			case "cert", "key", "cacert", "users", "linkkey":
 			default:
 				continue
 			}
@@ -194,8 +273,8 @@ func startupDiagnostics(stderr *os.File, args []string) (*log.Logger, func() err
 }
 
 func configurationInputs(cfg config.Config) []string {
-	paths := []string{cfg.CACertFile, cfg.CertFile, cfg.KeyFile}
-	for _, value := range []string{cfg.Username, cfg.Password} {
+	paths := []string{cfg.CACertFile, cfg.CertFile, cfg.KeyFile, cfg.UsersFile, cfg.LinkKeyFile}
+	for _, value := range []string{cfg.Username, cfg.Password, cfg.PasswordHash} {
 		if p, ok := strings.CutPrefix(value, "file:"); ok {
 			paths = append(paths, p)
 		}
@@ -208,8 +287,6 @@ func newHTTPServer(addr string, h http.Handler) *http.Server {
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
 }
@@ -225,25 +302,46 @@ func maxUploadBytes(maxMB int) int64 {
 }
 
 type basicAuthCredentials struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+	Users        *security.Users
+	Username     string
+	Password     string
+	PasswordHash string
 }
 
-func resolveBasicAuthCredentials(logger *log.Logger, usernameValue string, passwordValue string, fileCache map[string]basicAuthCredentials, protected ...security.SensitiveFile) (string, string, error) {
-	username, err := resolveCredentialValue(logger, "username", usernameValue, false, fileCache, protected...)
+func resolveBasicAuthCredentials(logger *log.Logger, cfg config.Config, protected ...security.SensitiveFile) (basicAuthCredentials, error) {
+	if cfg.UsersFile != "" {
+		content, err := security.ReadConfigInput(cfg.UsersFile, protected)
+		if err != nil {
+			return basicAuthCredentials{}, fmt.Errorf("read -users: %w", err)
+		}
+		users, err := security.ParseUsers(content)
+		if err != nil {
+			return basicAuthCredentials{}, fmt.Errorf("invalid -users file: %w", err)
+		}
+		return basicAuthCredentials{Users: users}, nil
+	}
+	fileCache := map[string]basicAuthCredentials{}
+	var creds basicAuthCredentials
+	var err error
+	creds.Username, err = resolveCredentialValue(logger, "username", cfg.Username, false, fileCache, protected...)
 	if err != nil {
-		return "", "", err
+		return basicAuthCredentials{}, err
 	}
-	password, err := resolveCredentialValue(logger, "password", passwordValue, true, fileCache, protected...)
+	if cfg.PasswordHash != "" {
+		creds.PasswordHash, err = resolveCredentialValue(logger, "passwordhash", cfg.PasswordHash, false, fileCache, protected...)
+		if err == nil {
+			err = security.ValidatePasswordHash(creds.PasswordHash)
+		}
+	} else {
+		creds.Password, err = resolveCredentialValue(logger, "password", cfg.Password, true, fileCache, protected...)
+	}
 	if err != nil {
-		return "", "", err
+		return basicAuthCredentials{}, err
 	}
-
-	if (usernameValue != "" || passwordValue != "") && (username == "" || password == "") {
-		return "", "", fmt.Errorf("both username and password must be configured for basic auth")
+	if (creds.Username == "") != (creds.Password == "" && creds.PasswordHash == "") {
+		return basicAuthCredentials{}, fmt.Errorf("both username and password must be configured for basic auth")
 	}
-
-	return username, password, nil
+	return creds, nil
 }
 
 func resolveCredentialValue(logger *log.Logger, label string, value string, warnOnPlain bool, fileCache map[string]basicAuthCredentials, protected ...security.SensitiveFile) (string, error) {
@@ -275,22 +373,40 @@ func resolveCredentialValue(logger *log.Logger, label string, value string, warn
 			if err != nil {
 				return "", fmt.Errorf("read %s credential file %q: %w", label, path, err)
 			}
-			if err := json.Unmarshal(content, &creds); err != nil {
-				return "", fmt.Errorf("parse %s credential file %q as JSON: %w", label, path, err)
+			// Preserve case-insensitive JSON field names and reject duplicate
+			// fields, including a second spelling of the same credential.
+			var fields struct {
+				Username     string  `json:"username"`
+				Password     *string `json:"password"`
+				PasswordHash *string `json:"passwordhash"`
+			}
+			if err := json.Unmarshal(content, &fields, json.MatchCaseInsensitiveNames(true), jsonv1.MatchCaseSensitiveDelimiter(true)); err != nil {
+				// A JSON syntax error can include part of the credential.
+				return "", fmt.Errorf("could not parse %s credential file %q as JSON", label, path)
+			}
+			creds.Username = fields.Username
+			switch {
+			case fields.Password != nil && fields.PasswordHash != nil:
+				return "", fmt.Errorf("credential file %q contains both password and passwordhash", path)
+			case fields.Password != nil:
+				creds.Password = *fields.Password
+			case fields.PasswordHash != nil:
+				creds.PasswordHash = *fields.PasswordHash
 			}
 			fileCache[path] = creds
 		}
 
-		if label == "password" {
-			if creds.Password == "" {
-				return "", fmt.Errorf("password missing in credential file %q", path)
-			}
-			return creds.Password, nil
+		resolved := creds.Username
+		switch label {
+		case "password":
+			resolved = creds.Password
+		case "passwordhash":
+			resolved = creds.PasswordHash
 		}
-		if creds.Username == "" {
-			return "", fmt.Errorf("username missing in credential file %q", path)
+		if resolved == "" {
+			return "", fmt.Errorf("%s missing in credential file %q", label, path)
 		}
-		return creds.Username, nil
+		return resolved, nil
 	}
 
 	if warnOnPlain && value != "" {

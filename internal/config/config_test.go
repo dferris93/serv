@@ -176,6 +176,8 @@ func TestTLSConfigurationFailsClosed(t *testing.T) {
 	}{
 		{"http", Config{}, true},
 		{"tls", Config{CertFile: "cert", KeyFile: "key"}, true},
+		{"http3", Config{CertFile: "cert", KeyFile: "key", HTTP3: true}, true},
+		{"http3-without-tls", Config{HTTP3: true}, false},
 		{"mtls", Config{CertFile: "cert", KeyFile: "key", CACertFile: "ca", ClientCertAuth: true}, true},
 		{"cert-only", Config{CertFile: "cert"}, false},
 		{"key-only", Config{KeyFile: "key"}, false},

@@ -56,7 +56,16 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 		writeRequestError(rw, result.Auth, result.Public, result.Status)
 		return
 	}
-	if r.Header.Values("Content-Range") != nil {
+	if r.Method == http.MethodGet {
+		if target.FileName == "" {
+			http.NotFound(rw, r)
+			return
+		}
+		h.serveLinkForm(rw, r, target)
+		return
+	}
+	partial := r.Header.Values("Content-Range") != nil
+	if partial && !h.Resume {
 		http.Error(rw, "partial uploads are not supported", http.StatusBadRequest)
 		return
 	}
@@ -93,7 +102,20 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 		h.writeSingleUploadResult(rw, uploadFileResult{Name: target.FileName, Status: "error", Message: err.Error()})
 		return
 	}
-	if !target.OneTimeUpload && (target.conditions != nil || h.UploadOverwrite) {
+	var chunk uploadChunk
+	if partial {
+		var valid bool
+		chunk, valid = parseUploadChunk(r)
+		if !valid {
+			http.Error(rw, "invalid upload range", http.StatusBadRequest)
+			return
+		}
+		if h.UploadMaxBytes > 0 && chunk.total > h.UploadMaxBytes {
+			h.writeSingleUploadResult(rw, uploadWriteFailure(target.FileName, &http.MaxBytesError{Limit: h.UploadMaxBytes}))
+			return
+		}
+	}
+	if chunk.start == 0 && !target.OneTimeUpload && (target.conditions != nil || h.UploadOverwrite) {
 		dir, _, err := h.openUploadDir(&target)
 		if err == nil {
 			target.original, err = h.snapshotUpload(r.Context(), dir, &target, target.FileName)
@@ -106,7 +128,7 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 	}
 
 	var src io.Reader = r.Body
-	if id := r.Header.Get(progressIDHeader); id != "" {
+	if id := r.Header.Get(progressIDHeader); partial || id != "" {
 		key, valid := progressKey(r, id)
 		if !valid {
 			http.Error(rw, "invalid upload progress ID", http.StatusBadRequest)
@@ -118,6 +140,14 @@ func (h *Handler) handleUpload(rw *logging.ResponseWriter, r *http.Request, ctx 
 			return
 		}
 		defer h.uploadProgress.Delete(key)
+		if partial {
+			h.receiveChunk(rw, r, &target, key, chunk, counter)
+			return
+		}
+		if _, exists := h.sessions.offset(key); exists {
+			http.Error(rw, "upload ID already in use", http.StatusConflict)
+			return
+		}
 		src = io.TeeReader(src, counter)
 	}
 	h.writeSingleUploadResult(rw, h.storeUploadedContent(r.Context(), &target, target.FileName, src))
@@ -133,6 +163,7 @@ type uploadTarget struct {
 	original      *destinationVersion
 	conditions    *uploadConditions
 	scanRoot      os.FileInfo
+	assembledSize int64
 }
 
 var errUploadLength = errors.New("upload length differs from Content-Length")
@@ -140,7 +171,11 @@ var errUploadLength = errors.New("upload length differs from Content-Length")
 func (target *uploadTarget) copyBody(dst io.Writer, src io.Reader) (int64, error) {
 	size, err := io.Copy(dst, src)
 	if err == nil && target.request != nil && target.request.Req != nil {
-		if expected := target.request.Req.ContentLength; expected >= 0 && size != expected {
+		expected := target.request.Req.ContentLength
+		if target.assembledSize > 0 {
+			expected = target.assembledSize
+		}
+		if expected >= 0 && size != expected {
 			return size, errUploadLength
 		}
 	}

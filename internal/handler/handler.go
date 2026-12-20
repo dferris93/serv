@@ -20,16 +20,21 @@ type Handler struct {
 	security.Tree
 	uploadOrigin        http.CrossOriginProtection
 	AllowDotFiles       bool
+	Compress            bool
 	AllowedIPs          security.IPChecker
 	Sensitive           []security.SensitiveFile
 	Username            string
 	Password            string
+	PasswordHash        string
+	Users               *security.Users
+	LinkKey             *security.LinkKey
 	Headers             map[string]string
 	Redirects           map[string]string
 	FilterGlobs         []string
 	RequestChecks       []security.RequestCheck
 	EntryFilters        []security.EntryFilter
 	UploadEnabled       bool
+	Resume              bool
 	UploadMaxBytes      int64
 	UploadOverwrite     bool
 	OneTimeDownloadDirs []string
@@ -38,6 +43,7 @@ type Handler struct {
 	Logger              *log.Logger
 
 	uploadProgress sync.Map // uploadProgressKey to *receivedBytes, only while the POST is active
+	sessions       uploadSessions
 	duplicates     duplicateIndex
 	protectLogOnce sync.Once
 	transferMu     sync.Mutex
@@ -85,28 +91,45 @@ func (h *Handler) protectLogFile() {
 	h.Sensitive = append(slices.Clip(h.Sensitive), security.SensitiveFile{Info: info})
 }
 
+func (h *Handler) authContext(r *http.Request, rel string) security.RequestContext {
+	return security.RequestContext{Req: r, Tree: h.Tree, RelPath: rel,
+		Username: h.Username, Password: h.Password, PasswordHash: h.PasswordHash, Users: h.Users}
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	r = security.WithAuthCache(r)
 	h.protectLogOnce.Do(h.protectLogFile)
-	policy := &responsePolicy{ResponseWriter: w, private: r.Header.Get("Authorization") != "" ||
-		h.AllowedIPs.Enabled() || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) ||
-		(r.Method != http.MethodGet && r.Method != http.MethodHead)}
+	policy := &responsePolicy{
+		ResponseWriter: w,
+		quicHead:       r.ProtoMajor == 3 && r.Method == http.MethodHead,
+		private: r.Header.Get("Authorization") != "" || h.AllowedIPs.Enabled() ||
+			(r.TLS != nil && len(r.TLS.VerifiedChains) > 0) ||
+			(r.Method != http.MethodGet && r.Method != http.MethodHead),
+	}
 	rw := logging.NewResponseWriter(policy)
+	var uploadForm bool
+	if h.LinkKey != nil {
+		policy.signed = true
+		policy.private = true
+		purpose := h.linkPurpose(r)
+		if purpose == "" {
+			h.logAndReturnError(rw, r, true, "403 invalid or expired link", http.StatusForbidden)
+			return
+		}
+		uploadForm = purpose == security.UploadLink && r.Method == http.MethodGet
+		policy.attachment = purpose == security.DownloadLink
+	}
 
 	if r.Method == http.MethodPost && h.uploadOrigin.Check(r) != nil {
 		h.logAndReturnError(rw, r, true, "cross-origin upload forbidden", http.StatusForbidden)
 		return
 	}
 
-	ctx := security.RequestContext{
-		Req:           r,
-		Tree:          h.Tree,
-		AllowDotFiles: h.AllowDotFiles,
-		AllowedIPs:    h.AllowedIPs,
-		Sensitive:     h.Sensitive,
-		FilterGlobs:   h.FilterGlobs,
-		Username:      h.Username,
-		Password:      h.Password,
-	}
+	ctx := h.authContext(r, "")
+	ctx.AllowDotFiles = h.AllowDotFiles
+	ctx.AllowedIPs = h.AllowedIPs
+	ctx.Sensitive = h.Sensitive
+	ctx.FilterGlobs = h.FilterGlobs
 	checks := h.RequestChecks
 	if len(checks) == 0 {
 		checks = security.DefaultRequestChecks()
@@ -115,7 +138,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.logAndReturnError(rw, r, result.Auth, result.Public, result.Status)
 		return
 	}
-	if r.Method == http.MethodPost && (len(h.OneTimeUploadDirs) != 0 || len(h.OneTimeDownloadDirs) != 0) {
+	if (r.Method == http.MethodPost || uploadForm) && (len(h.OneTimeUploadDirs) != 0 || len(h.OneTimeDownloadDirs) != 0) {
 		if _, _, _, err := h.resolveTransferPath(ctx.RelPath); err != nil {
 			h.logAndReturnError(rw, r, ctx.Authed, "404 not found", http.StatusNotFound)
 			return
@@ -123,6 +146,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if url, ok := h.Redirects[r.URL.Path]; ok {
+		if h.LinkKey != nil {
+			h.logAndReturnError(rw, r, ctx.Authed, "404 not found", http.StatusNotFound)
+			return
+		}
 		http.Redirect(rw, r, url, http.StatusFound)
 		h.logRequest(r, rw)
 		return
@@ -134,7 +161,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPost || uploadForm {
 		h.handleUpload(rw, r, &ctx)
 		h.logRequest(r, rw)
 		return
@@ -162,6 +189,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if opened.info.IsDir() {
+		if h.LinkKey != nil {
+			h.logAndReturnError(rw, r, ctx.Authed, "404 not found", http.StatusNotFound)
+			return
+		}
 		if h.isOneTimeUploadDir(opened.fullPath) || h.pathInDirs(opened.fullPath, h.OneTimeDownloadDirs, true) {
 			policy.private = true
 		}
@@ -177,7 +208,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if !index.info.IsDir() && !h.isOneTimeUploadPath(index.fullPath) {
 					if h.checkOpenedAuth(rw, r, indexRel, index.resolvedRel) {
 						policy.configured = h.Headers
-						h.serveOpenedFile(rw, r, index, ctx.Authed)
+						h.serveOpenedFile(rw, r, index, ctx.Authed, policy)
 					}
 					return
 				}
@@ -188,14 +219,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	policy.configured = h.Headers
-	h.serveOpenedFile(rw, r, opened, ctx.Authed)
+	h.serveOpenedFile(rw, r, opened, ctx.Authed, policy)
 }
 
 func (h *Handler) checkOpenedAuth(rw *logging.ResponseWriter, r *http.Request, relPath, resolvedRel string) bool {
-	ctx := security.RequestContext{
-		Req: r, Tree: h.Tree, RelPath: relPath,
-		Username: h.Username, Password: h.Password,
-	}
+	ctx := h.authContext(r, relPath)
 	result := security.CheckResolvedAuth(&ctx, resolvedRel)
 	if result != nil {
 		h.logAndReturnError(rw, r, result.Auth, result.Public, result.Status)
@@ -204,7 +232,7 @@ func (h *Handler) checkOpenedAuth(rw *logging.ResponseWriter, r *http.Request, r
 	return true
 }
 
-func (h *Handler) serveOpenedFile(rw *logging.ResponseWriter, r *http.Request, opened *openedPath, authed bool) {
+func (h *Handler) serveOpenedFile(rw *logging.ResponseWriter, r *http.Request, opened *openedPath, authed bool, policy *responsePolicy) {
 	if h.isOneTimeUploadPath(opened.fullPath) {
 		h.logAndReturnError(rw, r, authed, "404 not found", http.StatusNotFound)
 		return
@@ -215,7 +243,14 @@ func (h *Handler) serveOpenedFile(rw *logging.ResponseWriter, r *http.Request, o
 			rw.Header().Set(key, value)
 		}
 	}
-	if h.pathInDirs(opened.fullPath, h.OneTimeDownloadDirs, false) {
+	once := h.pathInDirs(opened.fullPath, h.OneTimeDownloadDirs, false)
+	if h.Compress && rw.Header().Get("Content-Encoding") == "" {
+		if !policy.negotiateEncoding(r, opened, once) {
+			h.logAndReturnError(rw, r, authed, "406 no acceptable content encoding", http.StatusNotAcceptable)
+			return
+		}
+	}
+	if once {
 		rw.Header().Set("Cache-Control", "no-store")
 		if r.Method == http.MethodGet {
 			if speculativeDownload(r) {
@@ -228,13 +263,17 @@ func (h *Handler) serveOpenedFile(rw *logging.ResponseWriter, r *http.Request, o
 	}
 	if opened.info.Size() > maxSnapshotBytes && r.Method == http.MethodGet {
 		delivery := &streamingResponse{ResponseWriter: rw, file: opened}
-		serveFileContent(delivery, r, opened)
-		if delivery.committed && (delivery.changed || delivery.written != delivery.expected) {
+		if policy.encoding != "" {
+			delivery.encoder = newEncoder(rw, policy.encoding)
+		}
+		serveFileContent(delivery, r, opened, "")
+		if delivery.committed && (delivery.changed || delivery.written != delivery.expected ||
+			(delivery.encoder != nil && delivery.encoder.Close() != nil)) {
 			h.logRequest(r, rw)
 			panic(http.ErrAbortHandler)
 		}
 	} else {
-		serveFileContent(rw, r, opened)
+		serveFileContent(rw, r, opened, policy.encoding)
 	}
 	h.logRequest(r, rw)
 }
@@ -427,5 +466,12 @@ func writeRequestError(rw *logging.ResponseWriter, ac bool, errorMsg string, err
 }
 
 func (h *Handler) logRequest(r *http.Request, rw *logging.ResponseWriter) {
+	// Omit the entire query even for malformed or denied links.
+	if h.LinkKey != nil {
+		safe := *r.URL
+		safe.RawQuery, safe.ForceQuery = "", false
+		r = r.WithContext(r.Context())
+		r.URL = &safe
+	}
 	logging.LogRequestWithProxyHeaders(h.Logger, r, rw.Size, rw.StatusCode, h.TrustProxyHeaders)
 }

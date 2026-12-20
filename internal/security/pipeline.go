@@ -19,6 +19,8 @@ type RequestContext struct {
 	FilterGlobs   []string
 	Username      string
 	Password      string
+	PasswordHash  string
+	Users         *Users
 	Authed        bool
 }
 
@@ -165,9 +167,9 @@ func CheckResolvedAuth(ctx *RequestContext, openedRel string) *CheckResult {
 			return &CheckResult{Status: http.StatusNotFound, Public: "404 not found", Auth: true}
 		}
 		if !found {
-			creds = HtaccessCredentials{Username: ctx.Username, Password: ctx.Password}
+			creds = HtaccessCredentials{Username: ctx.Username, Password: ctx.Password, PasswordHash: ctx.PasswordHash, Users: ctx.Users}
 		}
-		if !AuthCheck(ctx.Req, creds.Username, creds.Password) {
+		if !creds.matches(ctx.Req) {
 			ctx.Authed = false
 			return &CheckResult{Status: http.StatusUnauthorized, Public: "401 unauthorized", Auth: false}
 		}

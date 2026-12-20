@@ -23,8 +23,10 @@ type IPChecker struct {
 }
 
 type HtaccessCredentials struct {
-	Username string
-	Password string
+	Users        *Users
+	Username     string
+	Password     string
+	PasswordHash string
 }
 
 func ParseAllowedIPs(allowed []string) (IPChecker, error) {
@@ -228,7 +230,7 @@ func ResolveSensitiveFiles(files []string) ([]SensitiveFile, error) {
 }
 
 func (t Tree) IsSensitivePath(relPath string, sensitive []SensitiveFile) bool {
-	if relPath == "" || len(sensitive) == 0 {
+	if relPath == "" || (len(sensitive) == 0 && t.RotatedInputs == nil) {
 		return false
 	}
 
@@ -261,6 +263,9 @@ func (t Tree) IsSensitivePath(relPath string, sensitive []SensitiveFile) bool {
 func (t Tree) IsSensitiveFile(info os.FileInfo, sensitive []SensitiveFile) bool {
 	if info == nil {
 		return false
+	}
+	if t.RotatedInputs != nil && t.RotatedInputs.contains(info) {
+		return true
 	}
 	for _, file := range sensitive {
 		if os.SameFile(info, file.Info) {
@@ -325,7 +330,7 @@ func (t Tree) LoadHtaccessCredentials(relPath string) (HtaccessCredentials, bool
 			if err != nil {
 				return HtaccessCredentials{}, true, err
 			}
-			if creds.Username == "" || creds.Password == "" {
+			if creds.Users == nil && (creds.Username == "" || (creds.Password == "" && creds.PasswordHash == "")) {
 				return creds, true, fmt.Errorf(".htaccess missing username or password")
 			}
 			return creds, true, nil
@@ -420,6 +425,7 @@ func (t Tree) verifyHtaccessVersion(relPath, resolvedRel string, info os.FileInf
 
 func parseHtaccess(file io.Reader) (HtaccessCredentials, error) {
 	var creds HtaccessCredentials
+	var hasUser, hasPassword bool
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -432,19 +438,50 @@ func parseHtaccess(file io.Reader) (HtaccessCredentials, error) {
 
 		key, value := splitKeyValue(line)
 		if key == "" {
+			switch strings.ToLower(line) {
+			case "user", "username", "password", "pass", "passwordhash", "users":
+				return HtaccessCredentials{}, fmt.Errorf("missing .htaccess credential value")
+			}
 			continue
 		}
 
 		switch strings.ToLower(key) {
+		case "users":
+			if creds.Users != nil {
+				return HtaccessCredentials{}, fmt.Errorf("duplicate .htaccess users")
+			}
+			users, err := ParseUsers([]byte(value))
+			if err != nil {
+				return HtaccessCredentials{}, err
+			}
+			creds.Users = users
 		case "username", "user":
+			if hasUser {
+				return HtaccessCredentials{}, fmt.Errorf("duplicate .htaccess username")
+			}
+			hasUser = true
 			creds.Username = value
-		case "password", "pass":
-			creds.Password = value
+		case "password", "pass", "passwordhash":
+			if hasPassword {
+				return HtaccessCredentials{}, fmt.Errorf("multiple .htaccess passwords")
+			}
+			hasPassword = true
+			if strings.EqualFold(key, "passwordhash") {
+				if err := ValidatePasswordHash(value); err != nil {
+					return HtaccessCredentials{}, err
+				}
+				creds.PasswordHash = value
+			} else {
+				creds.Password = value
+			}
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
 		return HtaccessCredentials{}, err
+	}
+	if creds.Users != nil && (hasUser || hasPassword) {
+		return HtaccessCredentials{}, fmt.Errorf("mixed .htaccess users and single credentials")
 	}
 
 	return creds, nil

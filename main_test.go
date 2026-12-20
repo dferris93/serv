@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"serv/internal/config"
 )
 
 func newTestLogger() (*log.Logger, *bytes.Buffer) {
@@ -109,7 +111,7 @@ func TestResolveCredentialValueWarnOnPlainPassword(t *testing.T) {
 
 func TestResolveBasicAuthCredentialsRequiresBothValues(t *testing.T) {
 	logger, _ := newTestLogger()
-	_, _, err := resolveBasicAuthCredentials(logger, "user", "", map[string]basicAuthCredentials{})
+	_, err := resolveBasicAuthCredentials(logger, config.Config{Username: "user"})
 	if err == nil || !strings.Contains(err.Error(), "both username and password") {
 		t.Fatalf("expected partial credentials to fail, got %v", err)
 	}
@@ -117,12 +119,12 @@ func TestResolveBasicAuthCredentialsRequiresBothValues(t *testing.T) {
 
 func TestResolveBasicAuthCredentialsAllowsNoAuth(t *testing.T) {
 	logger, _ := newTestLogger()
-	username, password, err := resolveBasicAuthCredentials(logger, "", "", map[string]basicAuthCredentials{})
+	creds, err := resolveBasicAuthCredentials(logger, config.Config{})
 	if err != nil {
 		t.Fatalf("expected no auth to be allowed: %v", err)
 	}
-	if username != "" || password != "" {
-		t.Fatalf("expected empty credentials, got %q %q", username, password)
+	if creds != (basicAuthCredentials{}) {
+		t.Fatal("expected empty credentials")
 	}
 }
 
@@ -139,10 +141,10 @@ func TestNewHTTPServerConfiguresTimeouts(t *testing.T) {
 	if server.ReadHeaderTimeout != 5*time.Second {
 		t.Fatalf("unexpected ReadHeaderTimeout %s", server.ReadHeaderTimeout)
 	}
-	if server.ReadTimeout != 30*time.Second {
+	if server.ReadTimeout != 0 {
 		t.Fatalf("unexpected ReadTimeout %s", server.ReadTimeout)
 	}
-	if server.WriteTimeout != 30*time.Second {
+	if server.WriteTimeout != 0 {
 		t.Fatalf("unexpected WriteTimeout %s", server.WriteTimeout)
 	}
 	if server.IdleTimeout != 2*time.Minute {

@@ -5,8 +5,47 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 )
+
+// InputHistory keeps rotated TLS inputs private even if an old key is
+// renamed or its symlink retargeted again. Existing requests share this
+// append-only index without replacing the handler's startup policy.
+type InputHistory struct {
+	inodes sync.Map // [device, inode] -> struct{}
+}
+
+func inputID(info os.FileInfo) [2]uint64 {
+	st := info.Sys().(*syscall.Stat_t)
+	return [2]uint64{uint64(st.Dev), uint64(st.Ino)}
+}
+
+// Register each available input before reading it. A partial rotation may
+// leave a new private key in place while the matching certificate is absent.
+func (h *InputHistory) Register(paths ...string) ([]SensitiveFile, error) {
+	var inputs []SensitiveFile
+	var failed error
+	for _, path := range paths {
+		files, err := ResolveSensitiveFiles([]string{path})
+		if err != nil {
+			failed = err
+			continue
+		}
+		for _, input := range files {
+			if input.Info.Mode().IsRegular() {
+				h.inodes.Store(inputID(input.Info), struct{}{})
+			}
+		}
+		inputs = append(inputs, files...)
+	}
+	return inputs, failed
+}
+
+func (h *InputHistory) contains(info os.FileInfo) bool {
+	_, ok := h.inodes.Load(inputID(info))
+	return ok
+}
 
 // AbsoluteConfigPath preserves the kernel's lookup order for configuration
 // paths. filepath.Abs and filepath.Join clean ".." before following symlinks.
@@ -23,7 +62,7 @@ func AbsoluteConfigPath(path string) (string, error) {
 	return cwd + string(os.PathSeparator) + path, nil
 }
 
-// ReadConfigInput reads the same regular file that startup registered for
+// ReadConfigInput reads the same regular file that the caller registered for
 // protection. Opening nonblocking also lets a replaced FIFO fail promptly.
 func ReadConfigInput(path string, protected []SensitiveFile) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -51,7 +90,7 @@ func ReadConfigInput(path string, protected []SensitiveFile) ([]byte, error) {
 			}
 		}
 		if !found {
-			return nil, fmt.Errorf("configuration input %q changed during startup", path)
+			return nil, fmt.Errorf("configuration input %q changed before reading", path)
 		}
 	}
 	// Fix the read budget to the observed size. A growing file or a virtual

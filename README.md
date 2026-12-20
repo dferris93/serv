@@ -1,11 +1,12 @@
 # serv
 
-serv shares a directory over HTTP or HTTPS. It supports directory browsing, authenticated downloads, browser and command-line uploads, and one-time transfers.
-Compared to Caddy, `serv` is intentionally narrow: it focuses on lightweight static file serving with explicit flags, while Caddy is a full-featured web server and reverse proxy with automatic HTTPS and broader app routing/config support.
+serv shares a directory over HTTP or HTTPS. You can give people separate accounts, send [expiring links](#expiring-links), accept [resumable uploads](#resumable-uploads) in a write-only directory, or remove a file after a full download.
+
+serv focuses on file transfers. Caddy can handle automatic certificate renewal and reverse proxying for a public deployment. When running serv directly, you can reload a renewed certificate and key with SIGHUP.
 
 ## Getting started
 
-Building requires Go 1.27.4 or newer. Build and run from the checkout with these commands.
+Building requires Go 1.27.5 or newer. Build and run from the checkout with these commands.
 
 ```sh
 git clone https://github.com/dferris93/serv.git
@@ -25,16 +26,28 @@ Run `./serv [options]` or `./serv -h` for help. Use `-dir` to select the serving
 | Option | Behavior |
 | --- | --- |
 | `-dir PATH` | Serve this directory. Defaults to the current directory. |
+| `-compress` | Negotiate Zstandard (`zstd`) or gzip for public text files. Range requests and private transfers keep their original bytes. |
 | `-ip ADDRESS` | Listen on this address. Defaults to `127.0.0.1`. IPv6 literals are supported. |
-| `-port N` | Listen on this TCP port. Defaults to `8889`. |
+| `-port N` | Listen on this TCP port and, with `-http3`, the same UDP port. Defaults to `8889`. |
+| `-transfertimeout DURATION` | Set the inactivity timeout for body reads and response writes. The default is `30s`. Use `1m` for one minute or `0` to disable it. |
+| `-bandwidth N` | Limit the combined upload and download body bytes per second for each peer IP. Defaults to `0` for unlimited. |
+| `-maxconnections N` | Limit simultaneous connections per peer IP, including idle connections. Defaults to `0` for unlimited. |
 | `-log PATH` | Append Common Log Format records here. An empty value or `-` uses stdout. |
 | `-trustproxyheaders` | Use a proxy-supplied IP in access logs. The IP allowlist always checks the socket peer. |
-| `-cert FILE` | PEM server certificate. For a chain, put the leaf first and append the issuing intermediate certificates. Requires `-key`. |
+| `-cert FILE` | PEM server certificate. For a chain, put the leaf first and append the issuing intermediate certificates. Requires `-key`. SIGHUP reloads the pair. |
 | `-key FILE` | PEM private key matching the server certificate. Requires `-cert`. |
+| `-http3` | Add HTTP/3 over QUIC to HTTPS. Requires `-cert` and `-key`. |
 | `-mtls` | Require and verify a client certificate. Requires `-cert`, `-key` and `-cacert`. |
 | `-cacert FILE` | Trusted CA certificates in PEM format for TLS. With mTLS, these are the issuers trusted for client authentication. |
-| `-username VALUE` | Basic auth username. Accepts a literal, `env:NAME` or `file:PATH` to JSON credentials. Requires `-password`. |
+| `-username VALUE` | Basic auth username. Accepts a literal, `env:NAME` or `file:PATH` to JSON credentials. Requires either `-password` or `-passwordhash`. |
 | `-password VALUE` | Basic auth password. Accepts the same sources as the username. Literal passwords are visible in the process arguments. |
+| `-passwordhash VALUE` | Basic auth bcrypt hash. Accepts a literal, `env:NAME` or `file:PATH` to JSON containing `passwordhash`. Requires `-username` and conflicts with `-password`. |
+| `-hashpassword` | Read one password from stdin, print a bcrypt hash to stdout and exit. Use alone. |
+| `-users PATH` | Load a JSON object mapping usernames to bcrypt hashes at startup. Mutually exclusive with `-username`, `-password` and `-passwordhash`. |
+| `-linkkey FILE` | Require a signed URL for every file request on this listener. Supply a private file with exactly 32 random bytes. |
+| `-downloadlink URL` | Sign an absolute file URL for GET and HEAD, print it and exit. Use with `-linkkey` and `-linkttl`. |
+| `-uploadlink URL` | Sign an absolute filename URL for a browser upload or raw POST, print it and exit. Use with `-linkkey` and `-linkttl`. |
+| `-linkttl DURATION` | Set the validity of one new link, e.g. `30m` or `24h`. Required when signing. |
 | `-allowedips LIST` | Allow requests from these comma-separated IP addresses and CIDR networks. |
 | `-allowdotfiles` | Permit dotfiles subject to the protected-file and filter rules below. |
 | `-insecure` | Permit external symlink targets and eligible same-directory hardlinks. The access rules below still apply. |
@@ -42,6 +55,7 @@ Run `./serv [options]` or `./serv -h` for help. Use `-dir` to select the serving
 | `-header 'NAME: VALUE'` | Set a successful file or listing response header, including on HTTP 304. serv owns framing and file validators. Repeat for additional fields. |
 | `-redirect 'FROM:TO'` | Return HTTP 302 for an exact URL path after access checks. The destination may be a path or an absolute URL. Repeat for additional paths. |
 | `-upload` | Enable raw filename POSTs and the upload form on directory listings. |
+| `-resume` | Enable resumable raw POSTs and automatic browser chunk retries where uploads are allowed. |
 | `-uploadmaxmb N` | Maximum size per uploaded file in MiB. Defaults to 100. Zero allows unlimited incoming bytes. Negative values select the default. |
 | `-uploadoverwrite` | Allow ordinary uploads to replace existing regular files. Use with `-upload`. |
 | `-otd DIR` | Delete a file after one successful full GET. Repeat for additional directories. |
@@ -62,11 +76,46 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=localhost' \
 curl --cacert tls/server.crt https://localhost:8443/
 ```
 
-* Use HTTP Basic Auth
+* Serve HTTP/3 alongside HTTP/1.1 and HTTP/2
+
+```sh
+./serv -dir public -cert tls/server.crt -key tls/server.key -port 8443 -http3
+# With a curl build that supports HTTP/3
+curl --http3-only --cacert tls/server.crt https://localhost:8443/
 ```
-./serv -username admin -password admin 
+
+Allow both TCP and UDP on the chosen port. If either bind fails, serv exits. The HTTPS listener advertises HTTP/3 with `Alt-Svc`. QUIC requires TLS 1.3 and disables 0-RTT because even a GET can consume a one-time file. Both listeners share the certificate, client authentication, transfer policies and per-IP limits.
+
+* Reload a renewed server certificate
+
+After your certificate manager replaces both files at their configured paths, run `kill -HUP "$serv_pid"` with the PID of the HTTPS server. Keep keys and renewal files outside the served tree. Check stderr for `TLS certificate reloaded` or an error. New full handshakes use the replacement pair. Active connections and transfers continue uninterrupted.
+
+serv checks that the key matches, the supplied chain is in order, and its certificates are currently valid for server authentication. On failure, the previous pair stays active. Verify the hostname and client trust separately. Restart to change the `-cacert` trust bundle.
+
+* Generate a bcrypt hash and use it for Basic Auth
+
+```sh
+creds="$(mktemp)"
+hash="$(./serv -hashpassword)" &&
+  printf '{"username":"admin","passwordhash":"%s"}\n' "$hash" >"$creds" &&
+  ./serv -dir public -username "file:$creds" -passwordhash "file:$creds"
 ```
-Both `-username` and `-password` must resolve to non-empty values. Missing environment variables, unreadable credential files, invalid credential JSON, or partial credentials stop startup. TLS and credential inputs must resolve to regular files. If an input is replaced while serv starts, retry startup with the intended files in place.
+
+The prompt disables terminal echo. For scripts, pipe a single password to `-hashpassword` and close stdin. The password must be 1 to 72 bytes, excluding an optional final LF or CRLF. New hashes use bcrypt cost 10. serv accepts bcrypt `$2a$`, `$2b$` and `$2y$` with costs 04 through 16. Clients still send the original password, so use HTTPS on the network.
+
+Provide a nonempty username with exactly one password or hash. The `password` and `passwordhash` fields are mutually exclusive. Plain passwords remain literal, even when they look like hashes. Missing environment variables, unreadable credential files, invalid credential JSON, malformed hashes or partial credentials stop startup. TLS and credential inputs must resolve to regular files. If an input is replaced while serv starts, retry startup with the intended files in place.
+
+* Give two users separate passwords with the same access
+
+```sh
+users="$(mktemp)" &&
+  alice="$(./serv -hashpassword)" &&
+  bob="$(./serv -hashpassword)" &&
+  printf '{"alice":"%s","bob":"%s"}\n' "$alice" "$bob" >"$users" &&
+  ./serv -dir public -users "$users"
+```
+
+Enter Alice's password first, then Bob's. The JSON object must have at least one entry. Names are unique and case-sensitive. They cannot be empty or contain a colon, control characters or surrounding whitespace. Restart serv after changing the file.
 
 * Use HTTP Basic Auth with environment variables
 ```
@@ -86,11 +135,11 @@ EOF
 
 * Use HTTP Basic Auth with .htaccess (per-directory override)
 ```
-echo "username: admin" > /path/to/served/.htaccess
-echo "password: admin" >> /path/to/served/.htaccess
-./serv -dir /path/to/served
+hash="$(./serv -hashpassword)" &&
+  printf 'username: admin\npasswordhash: %s\n' "$hash" > /path/to/served/.htaccess &&
+  ./serv -dir /path/to/served
 ```
-* If a `.htaccess` file exists in a directory (or any parent up to the served root), its credentials override the CLI `-username`/`-password` for that subtree.
+* If a `.htaccess` file exists in a directory (or any parent up to the served root), its credentials override the global credentials for that subtree. Use one `username` with one `passwordhash` or `password`. To allow multiple users, put `users:` and the same JSON object as `-users` on a single line in `.htaccess`. Mixing these formats or duplicating entries blocks the subtree.
 
 * Use HTTP Basic Auth with TLS
 ```
@@ -174,6 +223,30 @@ curl -X POST --data-binary @./example.txt http://127.0.0.1:8889/uploads/example.
 
 HTTP 201 confirms the file was stored. The JSON response contains the `uploaded` and `failed` counts and a single entry in `files`. A rejected request can return a plain HTTP error.
 
+## Expiring links
+
+Use a dedicated listener for signed links. Generate a key once, outside the served directory, and keep it private. This example serves a report and accepts submissions to an existing write-only drop.
+
+```sh
+umask 077
+openssl rand -out links.key 32
+mkdir -p public/drop
+./serv -dir public -linkkey links.key -otu drop -resume
+```
+
+In another terminal, sign each URL with the same key. Replace the loopback address with the public HTTPS address when sharing over a network.
+
+```sh
+./serv -linkkey links.key -linkttl 30m -downloadlink http://127.0.0.1:8889/report.pdf
+./serv -linkkey links.key -linkttl 2h -uploadlink http://127.0.0.1:8889/drop/reply.pdf
+```
+
+Open an upload link in a browser to select one file, or use `curl --data-binary @local.pdf "$UPLOAD_URL"`. The link chooses the destination name, even when the local file has another name. A write-only drop still adds its SHA-256 suffix. A signed download returns an attachment. Links require a file path without a query, fragment or credentials. Directories and redirect routes are unavailable.
+
+Links remain reusable until expiry, subject to normal access, overwrite and one-time transfer rules. Signing an upload does not enable writes on its own. Each request, including each resumable chunk, must start before expiry. Use the original link to resume. In-flight transfers can finish after expiry. Rotating the key and restarting serv invalidates outstanding links.
+
+Treat the entire URL as a secret. The signature covers the host, non-default port, exact escaped path, purpose and expiry. When proxying, preserve the public Host and request URI, enforce HTTPS and omit query strings from proxy logs. serv omits queries from access logs in this mode and sends `no-store` and `no-referrer`. Browsers may still record URLs in history.
+
 ## Serving and access rules
 
 * TLS requires version 1.2 or higher.
@@ -200,7 +273,7 @@ HTTP 201 confirms the file was stored. The JSON response contains the `uploaded`
 * Uploads respect ACLs and security rules, including auth/IP restrictions, `-filter` patterns, dotfile policy, and sensitive file protections.
 * A URL ending in `/` or `/.` requires an existing directory. Filename URLs can include leading or trailing spaces encoded as `%20`. One-time directory options preserve leading and trailing spaces. Configured filesystem paths follow symlinks before resolving a subsequent `..`.
 * Send one file per request as the raw body of `POST /path/to/<filename>`. A raw POST to a directory returns HTTP 400. Multipart uploads, including `curl -F`, return HTTP 415.
-* For an ordinary filename POST, send `If-None-Match: *` to create only if absent. With `-uploadoverwrite`, send the ETag from a previous GET or HEAD in `If-Match` to replace only those exact bytes. A failed precondition returns HTTP 412. Send at most one `If-Unmodified-Since` date. It has one-second precision. Repeated dates return HTTP 400. Write-only drop uploads reject write preconditions. A `Content-Range` on the request returns HTTP 400 before publication.
+* For an ordinary filename POST, send `If-None-Match: *` to create only if absent. With `-uploadoverwrite`, send the ETag from a previous GET or HEAD in `If-Match` to replace only those exact bytes. A failed precondition returns HTTP 412. Send at most one `If-Unmodified-Since` date. It has one-second precision. Repeated dates return HTTP 400. Write-only drop uploads reject write preconditions. Without `-resume`, a `Content-Range` on the request returns HTTP 400 before publication.
 * Drop files onto the directory listing or choose them from disk. The browser requires JavaScript and uploads each file separately. The progress bar shows how much of the current file serv has received. The browser reports success after serv confirms storage. If confirmation is lost, it marks the upload unconfirmed. Check the destination or ask the operator to check the access log before retrying. Behind a reverse proxy, incremental progress requires the proxy to stream the request body and send progress checks to the same serv process. When ordinary overwrites are enabled, choose or drop one file at a time.
 * Same-origin browser uploads and command-line uploads work as usual. Browser POSTs identified as cross-origin return HTTP 403 before serv reads the upload body.
 * Unsupported HTTP content encodings and MIME transfer encodings return HTTP 415. Ambiguous or malformed content types return HTTP 400. The browser uploader stops on redirects.
@@ -214,7 +287,38 @@ HTTP 201 confirms the file was stored. The JSON response contains the `uploaded`
 * The configured access log and file-based credential sources receive the same path and inode protection as TLS files. serv rejects an access log that shares an inode with a configured TLS or credential file and suppresses diagnostics directed into such a file. Use a dedicated, single-link file outside upload staging and recovery directories for the log. When a service manager opens a regular log file without truncating it and passes it as stdout or stderr, serv appends its records.
 * Uploads become visible only after the entire file has been written. Names beginning with `.serv-upload-` are reserved for temporary uploads and are never served, even with `-allowdotfiles`.
 
+## Resumable uploads
+
+Add `-resume` to `-upload` or `-otu`. The browser sends files larger than 4 MiB in 4 MiB chunks. On a lost response it checks the server's offset and can retry an interrupted chunk once while the page stays open. Ordinary single POSTs still work.
+
+Send ordered chunks to the same filename URL. Use a fresh random 128-bit hex ID per file and keep it private. Repeat the same credentials, client certificate and any upload preconditions. Byte ranges are inclusive and the total must fit `-uploadmaxmb`.
+
+```sh
+# With ./serv -upload -resume running
+url=http://127.0.0.1:8889/example.txt
+id="Serv-Upload-ID: $(openssl rand -hex 16)"
+curl -i -H "$id" -H 'Content-Range: bytes 0-2/6' --data-binary abc "$url"
+curl -I -H "$id" "$url"
+curl -i -H "$id" -H 'Content-Range: bytes 3-5/6' --data-binary def "$url"
+```
+
+A partial POST or HEAD returns HTTP 204 and `Serv-Upload-Offset`, the first byte of the next chunk. An interrupted chunk must be sent again from that offset. `Serv-Upload-Received` may include bytes still in flight. Wait for `Serv-Upload-Active: 1` to disappear before continuing. Overlapping chunks or changed totals return HTTP 409. Only the final HTTP 201 confirms storage. If that response is lost and HEAD returns 404, check the destination before restarting.
+
+Send all requests to one serv process. It holds at most 64 incomplete files in private temporary storage. Idle sessions disappear after 15 minutes or on restart. Allow temporary disk space for assembly in addition to the normal upload staging space.
+
+## Transfer limits
+
+Use `./serv -dir public -upload -bandwidth 1048576 -maxconnections 8` to give each peer IP a combined 1 MiB/s across all uploads and downloads with up to eight simultaneous connections. The bandwidth limit applies to body bytes read or written by serv. Headers, protocol overhead and network buffering can make the measured wire rate differ. Time spent pacing transfers does not count toward the inactivity timeout.
+
+TCP and QUIC share the connection cap. Excess connections are refused before HTTP processing. Pending TLS handshakes and idle keep-alives count toward the cap. Multiple HTTP/2 or HTTP/3 streams on a single connection share one slot. Both limits use the actual peer IP even with `-trustproxyheaders`. Clients sharing a proxy or NAT address also share its limits.
+
+Uploads and downloads may run longer than `-transfertimeout`. Each read or bounded write gets a fresh deadline. A stalled upload leaves no partial file at its destination. This limit is independent of `-uploadmaxmb`. The 5s header timeout and 2m keep-alive idle timeout apply separately.
+
 ## Downloads and caching
+
+Use `./serv -dir public -compress` to compress public text, JSON, XML, JavaScript and WebAssembly files. The server honors `Accept-Encoding` quality weights, prefers Zstandard over gzip at equal weights and sends `Vary: Accept-Encoding`. It skips directory listings, pre-encoded files, private and one-time transfers, byte ranges and requests or responses marked `no-transform`. If the client rules out every available encoding, the file request returns HTTP 406.
+
+Small compressed responses carry the SHA-256 ETag of the encoded bytes. Larger files stream without a precomputed compressed length or tag. For a resumable download or a conditional upload, request the original file's ETag with `curl -I -H 'Accept-Encoding: identity' http://127.0.0.1:8889/example.txt`.
 
 * GET and HEAD return a strong SHA-256 ETag for files up to 1 MiB. A matching `If-Range` ETag permits resuming a download. For a valid byte range, a stale strong tag or an HTTP date requests a full response. Larger files have no strong ETag. Files larger than 1 MiB stream with metadata checks. Publish large files by renaming a completed file into place so active readers keep a stable version.
 * Use a single `Range` header with at most 200 byte ranges. For a one-time file, a range probe that would otherwise be ignored returns HTTP 416 and leaves the file available. A repeated, weak or malformed `If-Range` with a range request also returns HTTP 416, unless a precondition such as a matching `If-None-Match` already selects a response. `If-Match` and `If-None-Match` lists can span multiple header lines.
